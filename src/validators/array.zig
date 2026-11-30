@@ -10,6 +10,7 @@ const Path = diagnostics.Path;
 pub fn ArrayConfig(comptime Item: type) type {
     return struct {
         required: bool = true,
+        nullable: bool = false,
         min: ?usize = null,
         max: ?usize = null,
         @"test": ?*const fn (value: []const Item) ?[]const u8 = null,
@@ -30,6 +31,7 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
         const Self = @This();
         pub const Type = []const Item;
         pub const required = config.required;
+        pub const nullable = config.nullable;
 
         pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
             return validator.validate(Self, allocator, input);
@@ -169,8 +171,9 @@ test "length, then items, then the custom test" {
     });
 }
 
-test "required by default; optional accepts null" {
-    try expectMessages(Array(Number(u8, .{}), .{}), null, &.{.{ .path = "", .message = diagnostics.required_message }});
+test "not nullable by default; optional or nullable accepts a Zig null" {
+    try expectMessages(Array(Number(u8, .{}), .{}), null, &.{.{ .path = "", .message = diagnostics.null_message }});
+    try expectMessages(Array(Number(u8, .{}), .{ .nullable = true, .min = 1 }), null, &.{});
     try expectMessages(Array(Number(u8, .{}), .{ .required = false, .min = 1 }), null, &.{});
 }
 
@@ -215,12 +218,13 @@ test "fromJson reports every bad item" {
         .{ .path = "[0]", .message = "must be at least 2" },
         .{ .path = "[1]", .message = diagnostics.number_message },
         .{ .path = "[2]", .message = "must be between 0 and 255" },
-        .{ .path = "[3]", .message = diagnostics.required_message },
+        .{ .path = "[3]", .message = diagnostics.null_message },
     });
 }
 
-test "fromJson allows null for optional items" {
-    try expectJson(Array(Number(u8, .{ .required = false }), .{}), "[1, null, 3]", &.{ 1, null, 3 }, &.{});
+test "fromJson allows null only for nullable items" {
+    try expectJson(Array(Number(u8, .{ .nullable = true }), .{}), "[1, null, 3]", &.{ 1, null, 3 }, &.{});
+    try expectJson(Array(Number(u8, .{ .required = false }), .{}), "[1, null]", null, &.{.{ .path = "[1]", .message = diagnostics.null_message }});
 }
 
 test "fromJson runs the custom test only when every item converted" {

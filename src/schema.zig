@@ -16,20 +16,28 @@ fn nullDefault(comptime T: type) *const anyopaque {
     }.value;
 }
 
-pub fn Schema(comptime shape: anytype) type {
-    const Shape = @TypeOf(shape);
+pub const SchemaConfig = struct {
+    required: bool = true,
+    nullable: bool = false,
+};
+
+pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type {
+    const Shape = @TypeOf(definition);
     if (@typeInfo(Shape) != .@"struct")
         @compileError("Schema expects a struct literal, got " ++ @typeName(Shape));
 
     const names = @typeInfo(Shape).@"struct".field_names;
     inline for (names) |name| {
-        const V = @field(shape, name);
+        const V = @field(definition, name);
         if (@TypeOf(V) != type or !isValidator(V))
             @compileError("field '" ++ name ++ "' must be a validator type (a type with `Type` and `fromValue` declarations)");
     }
 
     return struct {
         const Self = @This();
+        pub const shape = definition;
+        pub const required = config.required;
+        pub const nullable = config.nullable;
 
         pub const Type = blk: {
             var types: [names.len]type = undefined;
@@ -59,8 +67,12 @@ pub fn Schema(comptime shape: anytype) type {
             var complete = true;
             inline for (names) |name| {
                 const field_path = path.field(name);
-                const field_input = if (@hasField(Input, name)) @field(input, name) else null;
-                const field_value = try validator.fromValueSlot(@field(shape, name), "field '" ++ name ++ "'", arena, field_input, &field_path, diag);
+                const V = @field(shape, name);
+                const what = "field '" ++ name ++ "'";
+                const field_value = if (@hasField(Input, name))
+                    try validator.fromValueSlot(V, what, arena, @field(input, name), &field_path, diag)
+                else
+                    try validator.undefinedSlot(V, what, &field_path, diag);
                 if (field_value) |v| @field(out, name) = v else complete = false;
             }
             return if (complete) out else null;
@@ -94,13 +106,13 @@ const Array = @import("validators/array.zig").Array;
 const Address = Schema(.{
     .number = Number(u32, .{ .min = 1 }),
     .street = String(.{ .min = 1 }),
-});
+}, .{});
 
 const User = Schema(.{
     .name = String(.{ .min = 2, .max = 20 }),
     .age = Number(u8, .{ .min = 18 }),
     .address = Address,
-});
+}, .{});
 
 test "isValidator" {
     try testing.expect(isValidator(Number(u8, .{})));
@@ -187,7 +199,7 @@ test "only failing fields are reported" {
 }
 
 test "value may have extra fields" {
-    var diag = try Schema(.{ .age = Number(u8, .{ .min = 18 }) }).validate(testing.allocator, .{
+    var diag = try Schema(.{ .age = Number(u8, .{ .min = 18 }) }, .{}).validate(testing.allocator, .{
         .age = @as(u8, 10),
         .ignored = "not in the schema",
     });
@@ -198,7 +210,7 @@ test "value may have extra fields" {
 
 test "works with a named struct type" {
     const Point = struct { x: i32, y: i32 };
-    const P = Schema(.{ .x = Number(i32, .{ .min = 0 }), .y = Number(i32, .{ .max = 0 }) });
+    const P = Schema(.{ .x = Number(i32, .{ .min = 0 }), .y = Number(i32, .{ .max = 0 }) }, .{});
     var diag = try P.validate(testing.allocator, Point{ .x = -1, .y = 1 });
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 2), diag.issues().len);
@@ -207,7 +219,7 @@ test "works with a named struct type" {
 }
 
 test "empty schema accepts anything" {
-    var diag = try Schema(.{}).validate(testing.allocator, .{ .a = @as(u8, 1) });
+    var diag = try Schema(.{}, .{}).validate(testing.allocator, .{ .a = @as(u8, 1) });
     defer diag.deinit();
     try testing.expect(diag.isValid());
 }
@@ -223,11 +235,11 @@ test "fromValue prefixes nested paths" {
     try testing.expectEqualStrings("user.home.number", diag.issues()[0].path);
 }
 
-test "optional fields accept null, required fields report it" {
+test "optional fields accept a Zig null, required ones report it" {
     const Profile = Schema(.{
         .nickname = String(.{ .required = false, .min = 2 }),
         .age = Number(u8, .{}),
-    });
+    }, .{});
     var diag = try Profile.validate(testing.allocator, .{
         .nickname = @as(?[]const u8, null),
         .age = @as(?u8, null),
@@ -235,7 +247,7 @@ test "optional fields accept null, required fields report it" {
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("age", diag.issues()[0].path);
-    try testing.expectEqualStrings("is required", diag.issues()[0].message);
+    try testing.expectEqualStrings(diagnostics.null_message, diag.issues()[0].message);
 }
 
 test "isRequired" {
@@ -251,7 +263,7 @@ test "optional fields may be missing from the value" {
         .nickname = String(.{ .required = false, .min = 2 }),
         .age = Number(u8, .{ .required = false, .min = 18 }),
         .score = Number(f32, .{ .max = 1 }),
-    });
+    }, .{});
     var diag = try Profile.validate(testing.allocator, .{ .score = @as(f32, 1.5) });
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
@@ -292,7 +304,7 @@ test "custom validator type can be used in a schema" {
             return value;
         }
     };
-    var diag = try Schema(.{ .n = Even }).validate(testing.allocator, .{ .n = @as(u8, 3) });
+    var diag = try Schema(.{ .n = Even }, .{}).validate(testing.allocator, .{ .n = @as(u8, 3) });
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("must be even", diag.issues()[0].message);
@@ -303,7 +315,7 @@ test "Type mirrors the schema's fields and types" {
         .name = String(.{}),
         .age = Number(u8, .{ .required = false }),
         .score = Number(f32, .{}),
-    });
+    }, .{});
     const info = @typeInfo(Profile.Type).@"struct";
     try testing.expectEqual(@as(usize, 3), info.field_names.len);
     try testing.expectEqualStrings("name", info.field_names[0]);
@@ -318,7 +330,7 @@ test "Type defaults optional fields to null" {
     const Profile = Schema(.{
         .name = String(.{}),
         .nickname = String(.{ .required = false }),
-    });
+    }, .{});
     const p: Profile.Type = .{ .name = "Ana" };
     try testing.expectEqual(@as(?[]const u8, null), p.nickname);
 }
@@ -334,12 +346,8 @@ test "Type nests schema values" {
 }
 
 test "optional nested schema becomes an optional struct" {
-    const Optional = struct {
-        pub const Type = Address.Type;
-        pub const required = false;
-        pub const fromValue = Address.fromValue;
-    };
-    try testing.expectEqual(?Address.Type, @FieldType(Schema(.{ .home = Optional }).Type, "home"));
+    const Optional = Schema(Address.shape, .{ .required = false });
+    try testing.expectEqual(?Address.Type, @FieldType(Schema(.{ .home = Optional }, .{}).Type, "home"));
 }
 
 test "a Type can be validated by its own schema" {
@@ -355,7 +363,7 @@ test "a Type can be validated by its own schema" {
 }
 
 test "empty schema has an empty Type" {
-    try testing.expectEqual(@as(usize, 0), @typeInfo(Schema(.{}).Type).@"struct".field_names.len);
+    try testing.expectEqual(@as(usize, 0), @typeInfo(Schema(.{}, .{}).Type).@"struct".field_names.len);
 }
 
 fn expectIssues(result: anytype, expected: []const Issue) !void {
@@ -408,18 +416,18 @@ test "parseJson reports missing and null required fields" {
     );
     defer result.deinit();
     try expectIssues(&result, &.{
-        .{ .path = "name", .message = diagnostics.required_message },
+        .{ .path = "name", .message = diagnostics.null_message },
         .{ .path = "age", .message = diagnostics.required_message },
         .{ .path = "address.number", .message = diagnostics.required_message },
     });
 }
 
-test "parseJson sets missing and null optional fields to null" {
+test "parseJson converts undefined and null to null" {
     const Profile = Schema(.{
         .name = String(.{}),
-        .nickname = String(.{ .required = false, .min = 2 }),
+        .nickname = String(.{ .required = false, .nullable = true, .min = 2 }),
         .age = Number(u8, .{ .required = false }),
-    });
+    }, .{});
     var result = try Profile.parseJson(testing.allocator,
         \\{"name": "Ana", "nickname": null}
     );
@@ -429,8 +437,124 @@ test "parseJson sets missing and null optional fields to null" {
     try testing.expectEqual(@as(?u8, null), p.age);
 }
 
+test "required and nullable are independent in JSON" {
+    const P = Schema(.{
+        .plain = Number(u8, .{}),
+        .optional = Number(u8, .{ .required = false }),
+        .nullable = Number(u8, .{ .nullable = true }),
+        .both = Number(u8, .{ .required = false, .nullable = true }),
+    }, .{});
+    try testing.expectEqual(u8, @FieldType(P.Type, "plain"));
+    try testing.expectEqual(?u8, @FieldType(P.Type, "optional"));
+    try testing.expectEqual(?u8, @FieldType(P.Type, "nullable"));
+    try testing.expectEqual(?u8, @FieldType(P.Type, "both"));
+
+    var missing = try P.parseJson(testing.allocator, "{}");
+    defer missing.deinit();
+    try expectIssues(&missing, &.{
+        .{ .path = "plain", .message = diagnostics.required_message },
+        .{ .path = "nullable", .message = diagnostics.required_message },
+    });
+
+    var nulls = try P.parseJson(testing.allocator,
+        \\{"plain": null, "optional": null, "nullable": null, "both": null}
+    );
+    defer nulls.deinit();
+    try expectIssues(&nulls, &.{
+        .{ .path = "plain", .message = diagnostics.null_message },
+        .{ .path = "optional", .message = diagnostics.null_message },
+    });
+
+    var ok = try P.parseJson(testing.allocator,
+        \\{"plain": 1, "nullable": null}
+    );
+    defer ok.deinit();
+    const v = ok.value.?;
+    try testing.expectEqual(@as(?u8, null), v.optional);
+    try testing.expectEqual(@as(?u8, null), v.nullable);
+    try testing.expectEqual(@as(?u8, null), v.both);
+}
+
+test "required and nullable in Zig input: a null counts as either" {
+    const P = Schema(.{
+        .plain = Number(u8, .{}),
+        .optional = Number(u8, .{ .required = false }),
+        .nullable = Number(u8, .{ .nullable = true }),
+    }, .{});
+    var missing = try P.validate(testing.allocator, .{});
+    defer missing.deinit();
+    try expectIssues(&missing, &.{
+        .{ .path = "plain", .message = diagnostics.required_message },
+        .{ .path = "nullable", .message = diagnostics.required_message },
+    });
+    var nulls = try P.validate(testing.allocator, .{ .plain = null, .optional = null, .nullable = null });
+    defer nulls.deinit();
+    try expectIssues(&nulls, &.{.{ .path = "plain", .message = diagnostics.null_message }});
+}
+
+test "a Type value always passes its own schema" {
+    const P = Schema(.{
+        .optional = Number(u8, .{ .required = false }),
+        .nullable = Number(u8, .{ .nullable = true }),
+    }, .{});
+    var result = try P.validate(testing.allocator, P.Type{ .nullable = null });
+    defer result.deinit();
+    try testing.expect(result.isValid());
+}
+
+test "Type defaults only optional fields to null" {
+    const P = Schema(.{
+        .optional = Number(u8, .{ .required = false }),
+        .nullable = Number(u8, .{ .nullable = true }),
+    }, .{});
+    const info = @typeInfo(P.Type).@"struct";
+    try testing.expect(info.field_attrs[0].default_value_ptr != null);
+    try testing.expect(info.field_attrs[1].default_value_ptr == null);
+}
+
+test "nullable and optional nested schemas" {
+    const P = Schema(.{
+        .home = Schema(Address.shape, .{ .nullable = true }),
+        .work = Schema(Address.shape, .{ .required = false }),
+    }, .{});
+    try testing.expectEqual(?Address.Type, @FieldType(P.Type, "home"));
+    try testing.expectEqual(?Address.Type, @FieldType(P.Type, "work"));
+
+    var ok = try P.parseJson(testing.allocator,
+        \\{"home": null}
+    );
+    defer ok.deinit();
+    try testing.expect(ok.value.?.home == null);
+    try testing.expect(ok.value.?.work == null);
+
+    var bad = try P.parseJson(testing.allocator,
+        \\{"work": null}
+    );
+    defer bad.deinit();
+    try expectIssues(&bad, &.{
+        .{ .path = "home", .message = diagnostics.required_message },
+        .{ .path = "work", .message = diagnostics.null_message },
+    });
+
+    var nested = try P.parseJson(testing.allocator,
+        \\{"home": {"number": 0, "street": "x"}}
+    );
+    defer nested.deinit();
+    try expectIssues(&nested, &.{.{ .path = "home.number", .message = "must be at least 1" }});
+}
+
+test "nullable schema at the root" {
+    var rejected = try Address.parseJson(testing.allocator, "null");
+    defer rejected.deinit();
+    try expectIssues(&rejected, &.{.{ .path = "", .message = diagnostics.null_message }});
+    var accepted = try Schema(Address.shape, .{ .nullable = true }).parseJson(testing.allocator, "null");
+    defer accepted.deinit();
+    try testing.expect(accepted.isValid());
+    try testing.expect(accepted.value == null);
+}
+
 test "parseJson validates present optional fields" {
-    const Profile = Schema(.{ .nickname = String(.{ .required = false, .min = 2 }) });
+    const Profile = Schema(.{ .nickname = String(.{ .required = false, .min = 2 }) }, .{});
     var result = try Profile.parseJson(testing.allocator,
         \\{"nickname": "A"}
     );
@@ -509,7 +633,7 @@ const Customer = Schema(.{
     .tags = Array(String(.{ .min = 1 }), .{ .max = 3 }),
     .addresses = Array(Address, .{ .min = 1 }),
     .nicknames = Array(String(.{}), .{ .required = false }),
-});
+}, .{});
 
 test "arrays in a schema: Type" {
     try testing.expectEqual([]const []const u8, @FieldType(Customer.Type, "tags"));
@@ -591,12 +715,8 @@ test "top-level array paths start with an index" {
 }
 
 test "optional nested schema value is unwrapped before validation" {
-    const Optional = struct {
-        pub const Type = Address.Type;
-        pub const required = false;
-        pub const fromValue = Address.fromValue;
-    };
-    const S = Schema(.{ .home = Optional });
+    const Optional = Schema(Address.shape, .{ .required = false });
+    const S = Schema(.{ .home = Optional }, .{});
     var empty = try S.validate(testing.allocator, S.Type{});
     defer empty.deinit();
     try testing.expect(empty.isValid());

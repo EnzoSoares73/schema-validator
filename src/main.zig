@@ -21,22 +21,26 @@ const Address = Schema(.{
     .street = String(.{ .min = 1 }),
     .number = Number(u32, .{ .min = 1 }),
     .zip = String(.{ .min = 5, .max = 9, .required = false }),
-});
+}, .{});
 
 const User = Schema(.{
     .username = String(.{ .min = 3, .max = 20, .@"test" = noSpaces }),
     .age = Number(u8, .{ .min = 18 }),
     .score = Number(f32, .{ .min = 0, .max = 1 }),
-    .nickname = String(.{ .required = false, .min = 2 }),
+    .nickname = String(.{ .required = false, .nullable = true, .min = 2 }),
+    .manager_id = Number(u32, .{ .nullable = true }),
     .tags = Array(String(.{ .min = 1 }), .{ .max = 5, .@"test" = unique }),
     .addresses = Array(Address, .{ .min = 1 }),
-});
+    .billing = Schema(Address.shape, .{ .required = false, .nullable = true }),
+}, .{});
 
 const valid_json =
     \\{
     \\  "username": "ana_silva",
     \\  "age": 30,
     \\  "score": 0.85,
+    \\  "nickname": null,
+    \\  "manager_id": null,
     \\  "tags": ["admin", "early-adopter"],
     \\  "addresses": [
     \\    {"street": "Main St", "number": 10, "zip": "12345"},
@@ -53,10 +57,11 @@ const invalid_json =
     \\  "nickname": "A",
     \\  "tags": ["admin", "", "admin"],
     \\  "addresses": [
-    \\    {"street": "Main St", "number": 0},
+    \\    {"street": "Main St", "number": 0, "zip": null},
     \\    {"number": 2.5, "zip": "1"},
     \\    "home"
     \\  ],
+    \\  "billing": {"street": "Bill St"},
     \\  "unknown": "ignored"
     \\}
 ;
@@ -92,9 +97,11 @@ pub fn main() !void {
         var result = try User.validate(allocator, .{
             .username = "carla",
             .age = 42,
+            .manager_id = 7,
             .score = 0.5,
             .tags = .{"staff"},
             .addresses = .{.{ .street = "Main St", .number = 10 }},
+            .billing = .{ .street = "Bill St", .number = 1 },
         });
         defer result.deinit();
         try report(allocator, &result);
@@ -105,6 +112,7 @@ pub fn main() !void {
         var result = try User.validate(allocator, .{
             .username = "bob",
             .age = 300,
+            .manager_id = null,
             .score = 0.5,
             .tags = .{ "x", "x" },
             .addresses = .{
@@ -129,6 +137,8 @@ fn report(allocator: std.mem.Allocator, result: *const sv.Result(User.Type)) !vo
 
     std.debug.print("valid: {s}, {d} years old, score {d}\n", .{ user.username, user.age, user.score });
     std.debug.print("nickname: {s}\n", .{user.nickname orelse "(none)"});
+    if (user.manager_id) |id| std.debug.print("manager: #{d}\n", .{id}) else std.debug.print("manager: (none)\n", .{});
+    if (user.billing) |b| std.debug.print("billing: {s} {d}\n", .{ b.street, b.number }) else std.debug.print("billing: (none)\n", .{});
     for (user.tags) |tag| std.debug.print("tag: {s}\n", .{tag});
     for (user.addresses, 0..) |address, i| {
         std.debug.print("address[{d}]: {s} {d}, zip {s}\n", .{ i, address.street, address.number, address.zip orelse "(none)" });

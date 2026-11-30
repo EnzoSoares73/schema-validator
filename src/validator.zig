@@ -16,13 +16,17 @@ pub fn isRequired(comptime V: type) bool {
     return !@hasDecl(V, "required") or V.required;
 }
 
-pub fn SlotType(comptime V: type, comptime what: []const u8) type {
-    if (!@hasDecl(V, "Type"))
-        @compileError(what ++ " has no `Type` declaration, so its Type type cannot be derived");
-    return if (isRequired(V)) V.Type else ?V.Type;
+pub fn isNullable(comptime V: type) bool {
+    return @hasDecl(V, "nullable") and V.nullable;
 }
 
-fn missing(comptime V: type, comptime what: []const u8, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
+pub fn SlotType(comptime V: type, comptime what: []const u8) type {
+    if (!@hasDecl(V, "Type"))
+        @compileError(what ++ " has no `Type` declaration, so its type cannot be derived");
+    return if (isRequired(V) and !isNullable(V)) V.Type else ?V.Type;
+}
+
+pub fn undefinedSlot(comptime V: type, comptime what: []const u8, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
     if (comptime isRequired(V)) {
         try diag.add(path, diagnostics.required_message);
         return null;
@@ -30,11 +34,21 @@ fn missing(comptime V: type, comptime what: []const u8, path: *const Path, diag:
     return @as(SlotType(V, what), null);
 }
 
+fn nullSlot(comptime V: type, comptime what: []const u8, comptime accept: bool, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
+    if (!accept) {
+        try diag.add(path, diagnostics.null_message);
+        return null;
+    }
+    return @as(SlotType(V, what), null);
+}
+
 pub fn fromValueSlot(comptime V: type, comptime what: []const u8, arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
+    // Zig has no undefined, so undefined in JSON becomes null in zig
+    const accept_null = comptime isNullable(V) or !isRequired(V);
     switch (@typeInfo(@TypeOf(input))) {
-        .null => return missing(V, what, path, diag),
+        .null => return nullSlot(V, what, accept_null, path, diag),
         .optional => {
-            const present = input orelse return missing(V, what, path, diag);
+            const present = input orelse return nullSlot(V, what, accept_null, path, diag);
             const value = try V.fromValue(arena, present, path, diag) orelse return null;
             return value;
         },
@@ -48,8 +62,8 @@ pub fn fromValueSlot(comptime V: type, comptime what: []const u8, arena: std.mem
 pub fn fromJsonSlot(comptime V: type, comptime what: []const u8, arena: std.mem.Allocator, node: ?std.json.Value, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
     if (!@hasDecl(V, "fromJson"))
         @compileError(what ++ " has no `fromJson` function, so it cannot be parsed from JSON");
-    const present = node orelse std.json.Value.null;
-    if (present == .null) return missing(V, what, path, diag);
+    const present = node orelse return undefinedSlot(V, what, path, diag);
+    if (present == .null) return nullSlot(V, what, comptime isNullable(V), path, diag);
     const value = try V.fromJson(arena, present, path, diag) orelse return null;
     return value;
 }

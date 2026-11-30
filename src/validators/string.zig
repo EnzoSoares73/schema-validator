@@ -9,6 +9,7 @@ const Error = diagnostics.Error;
 
 pub const StringConfig = struct {
     required: bool = true,
+    nullable: bool = false,
     min: ?usize = null,
     max: ?usize = null,
     @"test": ?*const fn (value: []const u8) ?[]const u8 = null,
@@ -27,6 +28,7 @@ pub fn String(comptime config: StringConfig) type {
         const Self = @This();
         pub const Type = []const u8;
         pub const required = config.required;
+        pub const nullable = config.nullable;
 
         pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
             return validator.validate(Self, allocator, input);
@@ -143,9 +145,9 @@ test "custom test runs regardless of other failures" {
     try expectMessages(String(.{ .min = 1, .@"test" = noSpaces }), "\xff ", &.{ invalid_utf8_message, "must not contain spaces" });
 }
 
-test "required by default: null is reported" {
-    try expectMessages(String(.{}), null, &.{diagnostics.required_message});
-    try expectMessages(String(.{ .min = 3, .@"test" = noSpaces }), null, &.{diagnostics.required_message});
+test "not nullable by default: null is reported" {
+    try expectMessages(String(.{}), null, &.{diagnostics.null_message});
+    try expectMessages(String(.{ .min = 3, .@"test" = noSpaces }), null, &.{diagnostics.null_message});
 }
 
 test "required does not reject an empty string" {

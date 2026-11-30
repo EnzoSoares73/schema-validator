@@ -3,6 +3,7 @@ const std = @import("std");
 pub const Error = std.mem.Allocator.Error;
 
 pub const required_message = "is required";
+pub const null_message = "must not be null";
 pub const invalid_json_message = "must be valid JSON";
 pub const duplicate_key_message = "must not have duplicate keys";
 pub const object_message = "must be an object";

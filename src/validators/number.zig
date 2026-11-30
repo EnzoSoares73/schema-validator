@@ -15,6 +15,7 @@ pub fn NumberConfig(comptime T: type) type {
     };
     return struct {
         required: bool = true,
+        nullable: bool = false,
         min: ?Limit = null,
         max: ?Limit = null,
         @"test": ?*const fn (value: T) ?[]const u8 = null,
@@ -128,6 +129,7 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
         const Self = @This();
         pub const Type = T;
         pub const required = config.required;
+        pub const nullable = config.nullable;
 
         pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
             return validator.validate(Self, allocator, input);
@@ -235,9 +237,9 @@ test "custom test runs regardless of other failures" {
     try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 12, &.{});
 }
 
-test "required by default: null is reported" {
-    try expectMessages(Number(u8, .{}), null, &.{diagnostics.required_message});
-    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), null, &.{diagnostics.required_message});
+test "not nullable by default: null is reported" {
+    try expectMessages(Number(u8, .{}), null, &.{diagnostics.null_message});
+    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), null, &.{diagnostics.null_message});
 }
 
 test "optional: null is accepted and skips other checks" {
@@ -402,6 +404,23 @@ test "fromJson reports non-numbers" {
     try expectJson(Number(f32, .{}), "true", null, &.{diagnostics.number_message});
     try expectJson(Number(u8, .{}), "[1]", null, &.{diagnostics.number_message});
     try expectJson(Number(u8, .{}), "{}", null, &.{diagnostics.number_message});
+}
+
+test "nullable" {
+    try expectMessages(Number(u8, .{ .nullable = true, .min = 10 }), null, &.{});
+    try expectMessages(Number(u8, .{ .nullable = true, .min = 10 }), 3, &.{"must be at least 10"});
+    try testing.expectEqual(?u8, @import("../validator.zig").SlotType(Number(u8, .{ .nullable = true }), "x"));
+    try testing.expectEqual(u8, @import("../validator.zig").SlotType(Number(u8, .{}), "x"));
+}
+
+test "parseJson on a bare null" {
+    var rejected = try Number(u8, .{}).parseJson(testing.allocator, "null");
+    defer rejected.deinit();
+    try testing.expectEqualStrings(diagnostics.null_message, rejected.issues()[0].message);
+    var accepted = try Number(u8, .{ .nullable = true }).parseJson(testing.allocator, "null");
+    defer accepted.deinit();
+    try testing.expect(accepted.isValid());
+    try testing.expectEqual(@as(?u8, null), accepted.value);
 }
 
 test "fromJson validates the converted value" {
