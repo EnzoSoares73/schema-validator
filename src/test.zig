@@ -8,6 +8,7 @@ test {
     _ = @import("validators/number.zig");
     _ = @import("validators/string.zig");
     _ = @import("validators/array.zig");
+    _ = @import("validators/boolean.zig");
     _ = @import("validator.zig");
 
     std.testing.refAllDecls(@This());

@@ -9,6 +9,7 @@ pub const duplicate_key_message = "must not have duplicate keys";
 pub const object_message = "must be an object";
 pub const string_message = "must be a string";
 pub const number_message = "must be a number";
+pub const boolean_message = "must be a boolean";
 pub const integer_message = "must be an integer";
 pub const array_message = "must be an array";
 

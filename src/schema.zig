@@ -22,20 +22,26 @@ pub const SchemaConfig = struct {
 };
 
 pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type {
-    const Shape = @TypeOf(definition);
+    const fields = if (@TypeOf(definition) == type) blk: {
+        if (!@hasDecl(definition, "schema_fields"))
+            @compileError("Schema expects a struct literal or another Schema, got " ++ @typeName(definition));
+        break :blk definition.schema_fields;
+    } else definition;
+
+    const Shape = @TypeOf(fields);
     if (@typeInfo(Shape) != .@"struct")
-        @compileError("Schema expects a struct literal, got " ++ @typeName(Shape));
+        @compileError("Schema expects a struct literal or another Schema, got " ++ @typeName(Shape));
 
     const names = @typeInfo(Shape).@"struct".field_names;
     inline for (names) |name| {
-        const V = @field(definition, name);
+        const V = @field(fields, name);
         if (@TypeOf(V) != type or !isValidator(V))
             @compileError("field '" ++ name ++ "' must be a validator type (a type with `Type` and `fromValue` declarations)");
     }
 
     return struct {
         const Self = @This();
-        pub const shape = definition;
+        pub const schema_fields = fields;
         pub const required = config.required;
         pub const nullable = config.nullable;
 
@@ -43,7 +49,7 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             var types: [names.len]type = undefined;
             var attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
             for (names, &types, &attrs) |name, *T, *attr| {
-                const V = @field(shape, name);
+                const V = @field(fields, name);
                 T.* = validator.SlotType(V, "field '" ++ name ++ "'");
                 attr.* = if (isRequired(V)) .{} else .{ .default_value_ptr = nullDefault(V.Type) };
             }
@@ -67,7 +73,7 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             var complete = true;
             inline for (names) |name| {
                 const field_path = path.field(name);
-                const V = @field(shape, name);
+                const V = @field(fields, name);
                 const what = "field '" ++ name ++ "'";
                 const field_value = if (@hasField(Input, name))
                     try validator.fromValueSlot(V, what, arena, @field(input, name), &field_path, diag)
@@ -90,7 +96,7 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             var complete = true;
             inline for (names) |name| {
                 const field_path = path.field(name);
-                const field_value = try validator.fromJsonSlot(@field(shape, name), "field '" ++ name ++ "'", arena, object.get(name), &field_path, diag);
+                const field_value = try validator.fromJsonSlot(@field(fields, name), "field '" ++ name ++ "'", arena, object.get(name), &field_path, diag);
                 if (field_value) |v| @field(result, name) = v else complete = false;
             }
             return if (complete) result else null;
@@ -102,6 +108,7 @@ const testing = std.testing;
 const Number = @import("validators/number.zig").Number;
 const String = @import("validators/string.zig").String;
 const Array = @import("validators/array.zig").Array;
+const Boolean = @import("validators/boolean.zig").Boolean;
 
 const Address = Schema(.{
     .number = Number(u32, .{ .min = 1 }),
@@ -346,7 +353,7 @@ test "Type nests schema values" {
 }
 
 test "optional nested schema becomes an optional struct" {
-    const Optional = Schema(Address.shape, .{ .required = false });
+    const Optional = Schema(Address, .{ .required = false });
     try testing.expectEqual(?Address.Type, @FieldType(Schema(.{ .home = Optional }, .{}).Type, "home"));
 }
 
@@ -514,8 +521,8 @@ test "Type defaults only optional fields to null" {
 
 test "nullable and optional nested schemas" {
     const P = Schema(.{
-        .home = Schema(Address.shape, .{ .nullable = true }),
-        .work = Schema(Address.shape, .{ .required = false }),
+        .home = Schema(Address, .{ .nullable = true }),
+        .work = Schema(Address, .{ .required = false }),
     }, .{});
     try testing.expectEqual(?Address.Type, @FieldType(P.Type, "home"));
     try testing.expectEqual(?Address.Type, @FieldType(P.Type, "work"));
@@ -543,11 +550,51 @@ test "nullable and optional nested schemas" {
     try expectIssues(&nested, &.{.{ .path = "home.number", .message = "must be at least 1" }});
 }
 
+test "Schema accepts another Schema like Array does" {
+    const NullableAddress = Schema(Address, .{ .nullable = true });
+    try testing.expectEqual(Address.Type, NullableAddress.Type);
+    try testing.expectEqual(?Address.Type, @FieldType(Schema(.{ .a = NullableAddress }, .{}).Type, "a"));
+    try testing.expectEqual(Address.Type, Schema(NullableAddress, .{}).Type);
+    try testing.expect(!isRequired(Schema(Address, .{ .required = false })));
+}
+
+test "booleans in a schema" {
+    const Settings = Schema(.{
+        .terms = Boolean(.{ .equals = true }),
+        .newsletter = Boolean(.{ .required = false }),
+        .flags = Array(Boolean(.{}), .{}),
+    }, .{});
+    try testing.expectEqual(bool, @FieldType(Settings.Type, "terms"));
+    try testing.expectEqual(?bool, @FieldType(Settings.Type, "newsletter"));
+    try testing.expectEqual([]const bool, @FieldType(Settings.Type, "flags"));
+
+    var ok = try Settings.parseJson(testing.allocator,
+        \\{"terms": true, "flags": [true, false]}
+    );
+    defer ok.deinit();
+    try testing.expectEqual(@as(?bool, null), ok.value.?.newsletter);
+    try testing.expectEqualSlices(bool, &.{ true, false }, ok.value.?.flags);
+
+    var bad = try Settings.parseJson(testing.allocator,
+        \\{"terms": false, "newsletter": "yes", "flags": [1]}
+    );
+    defer bad.deinit();
+    try expectIssues(&bad, &.{
+        .{ .path = "terms", .message = "must be true" },
+        .{ .path = "newsletter", .message = diagnostics.boolean_message },
+        .{ .path = "flags[0]", .message = diagnostics.boolean_message },
+    });
+
+    var zig = try Settings.validate(testing.allocator, .{ .terms = false, .flags = .{true} });
+    defer zig.deinit();
+    try expectIssues(&zig, &.{.{ .path = "terms", .message = "must be true" }});
+}
+
 test "nullable schema at the root" {
     var rejected = try Address.parseJson(testing.allocator, "null");
     defer rejected.deinit();
     try expectIssues(&rejected, &.{.{ .path = "", .message = diagnostics.null_message }});
-    var accepted = try Schema(Address.shape, .{ .nullable = true }).parseJson(testing.allocator, "null");
+    var accepted = try Schema(Address, .{ .nullable = true }).parseJson(testing.allocator, "null");
     defer accepted.deinit();
     try testing.expect(accepted.isValid());
     try testing.expect(accepted.value == null);
@@ -715,7 +762,7 @@ test "top-level array paths start with an index" {
 }
 
 test "optional nested schema value is unwrapped before validation" {
-    const Optional = Schema(Address.shape, .{ .required = false });
+    const Optional = Schema(Address, .{ .required = false });
     const S = Schema(.{ .home = Optional }, .{});
     var empty = try S.validate(testing.allocator, S.Type{});
     defer empty.deinit();

@@ -5,6 +5,7 @@ const Schema = sv.Schema;
 const Number = sv.Number;
 const String = sv.String;
 const Array = sv.Array;
+const Boolean = sv.Boolean;
 
 fn noSpaces(value: []const u8) ?[]const u8 {
     return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else "must not contain spaces";
@@ -29,9 +30,11 @@ const User = Schema(.{
     .score = Number(f32, .{ .min = 0, .max = 1 }),
     .nickname = String(.{ .required = false, .nullable = true, .min = 2 }),
     .manager_id = Number(u32, .{ .nullable = true }),
+    .accepted_terms = Boolean(.{ .equals = true }),
+    .newsletter = Boolean(.{ .required = false }),
     .tags = Array(String(.{ .min = 1 }), .{ .max = 5, .@"test" = unique }),
     .addresses = Array(Address, .{ .min = 1 }),
-    .billing = Schema(Address.shape, .{ .required = false, .nullable = true }),
+    .billing = Schema(Address, .{ .required = false, .nullable = true }),
 }, .{});
 
 const valid_json =
@@ -41,6 +44,8 @@ const valid_json =
     \\  "score": 0.85,
     \\  "nickname": null,
     \\  "manager_id": null,
+    \\  "accepted_terms": true,
+    \\  "newsletter": false,
     \\  "tags": ["admin", "early-adopter"],
     \\  "addresses": [
     \\    {"street": "Main St", "number": 10, "zip": "12345"},
@@ -55,6 +60,8 @@ const invalid_json =
     \\  "age": 300,
     \\  "score": "high",
     \\  "nickname": "A",
+    \\  "accepted_terms": false,
+    \\  "newsletter": "yes",
     \\  "tags": ["admin", "", "admin"],
     \\  "addresses": [
     \\    {"street": "Main St", "number": 0, "zip": null},
@@ -98,6 +105,7 @@ pub fn main() !void {
             .username = "carla",
             .age = 42,
             .manager_id = 7,
+            .accepted_terms = true,
             .score = 0.5,
             .tags = .{"staff"},
             .addresses = .{.{ .street = "Main St", .number = 10 }},
@@ -113,6 +121,7 @@ pub fn main() !void {
             .username = "bob",
             .age = 300,
             .manager_id = null,
+            .accepted_terms = false,
             .score = 0.5,
             .tags = .{ "x", "x" },
             .addresses = .{
@@ -137,6 +146,7 @@ fn report(allocator: std.mem.Allocator, result: *const sv.Result(User.Type)) !vo
 
     std.debug.print("valid: {s}, {d} years old, score {d}\n", .{ user.username, user.age, user.score });
     std.debug.print("nickname: {s}\n", .{user.nickname orelse "(none)"});
+    std.debug.print("newsletter: {s}\n", .{if (user.newsletter) |n| (if (n) "yes" else "no") else "(not answered)"});
     if (user.manager_id) |id| std.debug.print("manager: #{d}\n", .{id}) else std.debug.print("manager: (none)\n", .{});
     if (user.billing) |b| std.debug.print("billing: {s} {d}\n", .{ b.street, b.number }) else std.debug.print("billing: (none)\n", .{});
     for (user.tags) |tag| std.debug.print("tag: {s}\n", .{tag});

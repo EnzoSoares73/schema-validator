@@ -2,6 +2,7 @@ const diagnostics = @import("diagnostics.zig");
 const number = @import("validators/number.zig");
 const string = @import("validators/string.zig");
 const array = @import("validators/array.zig");
+const boolean = @import("validators/boolean.zig");
 
 pub const Schema = @import("schema.zig").Schema;
 
@@ -9,6 +10,8 @@ pub const Number = number.Number;
 pub const NumberConfig = number.NumberConfig;
 pub const String = string.String;
 pub const StringConfig = string.StringConfig;
+pub const Boolean = boolean.Boolean;
+pub const BooleanConfig = boolean.BooleanConfig;
 pub const Array = array.Array;
 pub const ArrayConfig = array.ArrayConfig;
 
