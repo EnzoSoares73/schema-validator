@@ -13,6 +13,7 @@ pub fn NumberConfig(comptime T: type) type {
     return struct {
         min: ?Limit = null,
         max: ?Limit = null,
+        @"test": ?*const fn (value: T) ?[]const u8 = null,
     };
 }
 
@@ -25,6 +26,7 @@ fn typeBounds(comptime T: type) ?struct { lo: comptime_float, hi: comptime_float
 }
 
 fn fmtNum(comptime F: ?type, comptime x: anytype) []const u8 {
+    @setEvalBranchQuota(100_000);
     const Float = F orelse return std.fmt.comptimePrint("{d}", .{x});
     const a = @abs(@as(f128, x));
     if (a != 0 and (a < 1e-4 or a >= 1e9))
@@ -66,8 +68,117 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
         }
 
         pub fn collect(value: T, comptime path: []const u8, diag: *Diagnostics) Error!void {
-            if (min) |m| if (value < m) return diag.add(.{ .path = path, .message = min_message });
-            if (max) |m| if (value > m) return diag.add(.{ .path = path, .message = max_message });
+            if (min) |m| if (value < m) try diag.add(.{ .path = path, .message = min_message });
+            if (max) |m| if (value > m) try diag.add(.{ .path = path, .message = max_message });
+            if (config.@"test") |t| if (t(value)) |message| try diag.add(.{ .path = path, .message = message });
         }
     };
+}
+
+const testing = std.testing;
+
+fn expectMessages(comptime V: type, value: V.Value, expected: []const []const u8) !void {
+    var diag = try V.validate(testing.allocator, value);
+    defer diag.deinit();
+    try testing.expectEqual(expected.len, diag.issues().len);
+    for (expected, diag.issues()) |message, issue| {
+        try testing.expectEqualStrings("", issue.path);
+        try testing.expectEqualStrings(message, issue.message);
+    }
+}
+
+fn even(value: u8) ?[]const u8 {
+    return if (value % 2 == 0) null else "must be even";
+}
+
+test "no config accepts anything" {
+    try expectMessages(Number(u8, .{}), 0, &.{});
+    try expectMessages(Number(u8, .{}), 255, &.{});
+    try expectMessages(Number(f32, .{}), std.math.inf(f32), &.{});
+}
+
+test "min and max on integers" {
+    const N = Number(i16, .{ .min = -10, .max = 10 });
+    try expectMessages(N, -11, &.{"must be at least -10"});
+    try expectMessages(N, -10, &.{});
+    try expectMessages(N, 0, &.{});
+    try expectMessages(N, 10, &.{});
+    try expectMessages(N, 11, &.{"must be at most 10"});
+}
+
+test "min and max on floats" {
+    const N = Number(f64, .{ .min = 0.5, .max = 2.5 });
+    try expectMessages(N, 0.25, &.{"must be at least 0.5"});
+    try expectMessages(N, 0.5, &.{});
+    try expectMessages(N, 2.5, &.{});
+    try expectMessages(N, 3, &.{"must be at most 2.5"});
+}
+
+test "limits at the edges of the type's range" {
+    try expectMessages(Number(u8, .{ .min = 0, .max = 255 }), 0, &.{});
+    try expectMessages(Number(i8, .{ .min = -128, .max = 127 }), -128, &.{});
+    try expectMessages(Number(f16, .{ .min = -65504, .max = 65504 }), 65504, &.{});
+}
+
+test "min equal to max" {
+    const N = Number(u8, .{ .min = 5, .max = 5 });
+    try expectMessages(N, 5, &.{});
+    try expectMessages(N, 4, &.{"must be at least 5"});
+}
+
+test "custom test" {
+    const N = Number(u8, .{ .@"test" = even });
+    try expectMessages(N, 4, &.{});
+    try expectMessages(N, 5, &.{"must be even"});
+}
+
+test "custom test runs regardless of other failures" {
+    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 3, &.{ "must be at least 10", "must be even" });
+    try expectMessages(Number(u8, .{ .max = 5, .@"test" = even }), 7, &.{ "must be at most 5", "must be even" });
+    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 12, &.{});
+}
+
+test "collect uses the given path" {
+    var diag: Diagnostics = .init(testing.allocator);
+    defer diag.deinit();
+    try Number(u8, .{ .min = 5 }).collect(1, "user.age", &diag);
+    try testing.expectEqual(@as(usize, 1), diag.issues().len);
+    try testing.expectEqualStrings("user.age", diag.issues()[0].path);
+}
+
+test "Value is the number type" {
+    try testing.expectEqual(u8, Number(u8, .{}).Value);
+    try testing.expectEqual(f32, Number(f32, .{}).Value);
+}
+
+test "typeBounds" {
+    const u = typeBounds(u8).?;
+    try testing.expectEqual(@as(comptime_float, 0), u.lo);
+    try testing.expectEqual(@as(comptime_float, 255), u.hi);
+    const i = typeBounds(i8).?;
+    try testing.expectEqual(@as(comptime_float, -128), i.lo);
+    try testing.expectEqual(@as(comptime_float, 127), i.hi);
+    const f = typeBounds(f32).?;
+    try testing.expectEqual(@as(comptime_float, std.math.floatMax(f32)), f.hi);
+    try testing.expectEqual(@as(comptime_float, -std.math.floatMax(f32)), f.lo);
+    try testing.expect(typeBounds(comptime_int) == null);
+}
+
+test "fmtNum" {
+    try testing.expectEqualStrings("-128", comptime fmtNum(null, -128));
+    try testing.expectEqualStrings("0", comptime fmtNum(f128, 0.0));
+    try testing.expectEqualStrings("0.5", comptime fmtNum(f128, 0.5));
+    try testing.expectEqualStrings("65504", comptime fmtNum(f16, 65504.0));
+    try testing.expectEqualStrings("1e40", comptime fmtNum(f128, 1e40));
+    try testing.expectEqualStrings("1e-5", comptime fmtNum(f128, 1e-5));
+    try testing.expectEqualStrings("3.4028235e38", comptime fmtNum(f32, std.math.floatMax(f32)));
+}
+
+test "out of memory does not leak" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var diag = try Number(u8, .{ .min = 10, .@"test" = even }).validate(allocator, 3);
+            diag.deinit();
+        }
+    }.run, .{});
 }
