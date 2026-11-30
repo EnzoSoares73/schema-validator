@@ -2,6 +2,8 @@ const std = @import("std");
 
 pub const Error = std.mem.Allocator.Error;
 
+pub const required_message = "is required";
+
 pub const Issue = struct {
     path: []const u8,
     message: []const u8,

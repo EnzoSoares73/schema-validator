@@ -5,6 +5,7 @@ const Diagnostics = diagnostics.Diagnostics;
 const Error = diagnostics.Error;
 
 pub const StringConfig = struct {
+    required: bool = true,
     min: ?usize = null,
     max: ?usize = null,
     @"test": ?*const fn (value: []const u8) ?[]const u8 = null,
@@ -22,15 +23,20 @@ pub fn String(comptime config: StringConfig) type {
     return struct {
         const Self = @This();
         pub const Value = []const u8;
+        pub const required = config.required;
 
-        pub fn validate(allocator: std.mem.Allocator, value: []const u8) Error!Diagnostics {
+        pub fn validate(allocator: std.mem.Allocator, value: ?[]const u8) Error!Diagnostics {
             var diag: Diagnostics = .init(allocator);
             errdefer diag.deinit();
             try Self.collect(value, "", &diag);
             return diag;
         }
 
-        pub fn collect(value: []const u8, comptime path: []const u8, diag: *Diagnostics) Error!void {
+        pub fn collect(maybe_value: ?[]const u8, comptime path: []const u8, diag: *Diagnostics) Error!void {
+            const value = maybe_value orelse {
+                if (config.required) try diag.add(.{ .path = path, .message = diagnostics.required_message });
+                return;
+            };
             if (config.min != null or config.max != null) {
                 if (std.unicode.utf8CountCodepoints(value)) |len| {
                     if (config.min) |m| if (len < m) try diag.add(.{ .path = path, .message = min_message });
@@ -46,7 +52,7 @@ pub fn String(comptime config: StringConfig) type {
 
 const testing = std.testing;
 
-fn expectMessages(comptime V: type, value: []const u8, expected: []const []const u8) !void {
+fn expectMessages(comptime V: type, value: ?[]const u8, expected: []const []const u8) !void {
     var diag = try V.validate(testing.allocator, value);
     defer diag.deinit();
     try testing.expectEqual(expected.len, diag.issues().len);
@@ -115,6 +121,22 @@ test "custom test runs regardless of other failures" {
     const S = String(.{ .min = 20, .@"test" = noSpaces });
     try expectMessages(S, "a b", &.{ "must be at least 20 characters", "must not contain spaces" });
     try expectMessages(String(.{ .min = 1, .@"test" = noSpaces }), "\xff ", &.{ invalid_utf8_message, "must not contain spaces" });
+}
+
+test "required by default: null is reported" {
+    try expectMessages(String(.{}), null, &.{diagnostics.required_message});
+    try expectMessages(String(.{ .min = 3, .@"test" = noSpaces }), null, &.{diagnostics.required_message});
+}
+
+test "required does not reject an empty string" {
+    try expectMessages(String(.{}), "", &.{});
+}
+
+test "optional: null is accepted and skips other checks" {
+    const S = String(.{ .required = false, .min = 3, .@"test" = noSpaces });
+    try expectMessages(S, null, &.{});
+    try expectMessages(S, "a ", &.{ "must be at least 3 characters", "must not contain spaces" });
+    try expectMessages(S, "abc", &.{});
 }
 
 test "collect uses the given path" {

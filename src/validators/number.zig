@@ -11,6 +11,7 @@ pub fn NumberConfig(comptime T: type) type {
         else => @compileError("Number expects a numeric type, got " ++ @typeName(T)),
     };
     return struct {
+        required: bool = true,
         min: ?Limit = null,
         max: ?Limit = null,
         @"test": ?*const fn (value: T) ?[]const u8 = null,
@@ -59,15 +60,20 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
     return struct {
         const Self = @This();
         pub const Value = T;
+        pub const required = config.required;
 
-        pub fn validate(allocator: std.mem.Allocator, value: T) Error!Diagnostics {
+        pub fn validate(allocator: std.mem.Allocator, value: ?T) Error!Diagnostics {
             var diag: Diagnostics = .init(allocator);
             errdefer diag.deinit();
             try Self.collect(value, "", &diag);
             return diag;
         }
 
-        pub fn collect(value: T, comptime path: []const u8, diag: *Diagnostics) Error!void {
+        pub fn collect(maybe_value: ?T, comptime path: []const u8, diag: *Diagnostics) Error!void {
+            const value = maybe_value orelse {
+                if (config.required) try diag.add(.{ .path = path, .message = diagnostics.required_message });
+                return;
+            };
             if (min) |m| if (value < m) try diag.add(.{ .path = path, .message = min_message });
             if (max) |m| if (value > m) try diag.add(.{ .path = path, .message = max_message });
             if (config.@"test") |t| if (t(value)) |message| try diag.add(.{ .path = path, .message = message });
@@ -77,7 +83,7 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
 
 const testing = std.testing;
 
-fn expectMessages(comptime V: type, value: V.Value, expected: []const []const u8) !void {
+fn expectMessages(comptime V: type, value: ?V.Value, expected: []const []const u8) !void {
     var diag = try V.validate(testing.allocator, value);
     defer diag.deinit();
     try testing.expectEqual(expected.len, diag.issues().len);
@@ -136,6 +142,18 @@ test "custom test runs regardless of other failures" {
     try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 3, &.{ "must be at least 10", "must be even" });
     try expectMessages(Number(u8, .{ .max = 5, .@"test" = even }), 7, &.{ "must be at most 5", "must be even" });
     try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 12, &.{});
+}
+
+test "required by default: null is reported" {
+    try expectMessages(Number(u8, .{}), null, &.{diagnostics.required_message});
+    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), null, &.{diagnostics.required_message});
+}
+
+test "optional: null is accepted and skips other checks" {
+    const N = Number(u8, .{ .required = false, .min = 10, .@"test" = even });
+    try expectMessages(N, null, &.{});
+    try expectMessages(N, 3, &.{ "must be at least 10", "must be even" });
+    try expectMessages(N, 12, &.{});
 }
 
 test "collect uses the given path" {

@@ -23,6 +23,12 @@ fn isValidator(comptime V: type) bool {
     };
 }
 
+/// A validator is optional only if it declares `required = false`;
+/// validators without the declaration (nested schemas, custom ones) are required.
+fn isRequired(comptime V: type) bool {
+    return !@hasDecl(V, "required") or V.required;
+}
+
 pub fn Schema(comptime shape: anytype) type {
     const Shape = @TypeOf(shape);
     if (@typeInfo(Shape) != .@"struct")
@@ -48,9 +54,12 @@ pub fn Schema(comptime shape: anytype) type {
         pub fn collect(value: anytype, comptime path: []const u8, diag: *Diagnostics) Error!void {
             const Value = @TypeOf(value);
             inline for (names) |name| {
-                if (!@hasField(Value, name))
-                    @compileError("value of type " ++ @typeName(Value) ++ " is missing field '" ++ name ++ "'");
-                try @field(shape, name).collect(@field(value, name), comptime joinPath(path, name), diag);
+                const V = @field(shape, name);
+                if (@hasField(Value, name)) {
+                    try V.collect(@field(value, name), comptime joinPath(path, name), diag);
+                } else if (comptime isRequired(V)) {
+                    try diag.add(.{ .path = comptime joinPath(path, name), .message = diagnostics.required_message });
+                }
             }
         }
     };
@@ -168,6 +177,67 @@ test "collect prefixes nested paths" {
     try Address.collect(.{ .number = @as(u32, 0), .street = "x" }, "user.home", &diag);
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("user.home.number", diag.issues()[0].path);
+}
+
+test "optional fields accept null, required fields report it" {
+    const Profile = Schema(.{
+        .nickname = String(.{ .required = false, .min = 2 }),
+        .age = Number(u8, .{}),
+    });
+    var diag = try Profile.validate(testing.allocator, .{
+        .nickname = @as(?[]const u8, null),
+        .age = @as(?u8, null),
+    });
+    defer diag.deinit();
+    try testing.expectEqual(@as(usize, 1), diag.issues().len);
+    try testing.expectEqualStrings("age", diag.issues()[0].path);
+    try testing.expectEqualStrings("is required", diag.issues()[0].message);
+}
+
+test "isRequired" {
+    try testing.expect(isRequired(Number(u8, .{})));
+    try testing.expect(!isRequired(Number(u8, .{ .required = false })));
+    try testing.expect(isRequired(String(.{})));
+    try testing.expect(!isRequired(String(.{ .required = false })));
+    try testing.expect(isRequired(User));
+}
+
+test "optional fields may be missing from the value" {
+    const Profile = Schema(.{
+        .nickname = String(.{ .required = false, .min = 2 }),
+        .age = Number(u8, .{ .required = false, .min = 18 }),
+        .score = Number(f32, .{ .max = 1 }),
+    });
+    var diag = try Profile.validate(testing.allocator, .{ .score = @as(f32, 1.5) });
+    defer diag.deinit();
+    try testing.expectEqual(@as(usize, 1), diag.issues().len);
+    try testing.expectEqualStrings("score", diag.issues()[0].path);
+}
+
+test "missing required fields are reported as required" {
+    var diag = try User.validate(testing.allocator, .{
+        .age = @as(u8, 30),
+        .address = .{ .street = "Main St" },
+    });
+    defer diag.deinit();
+
+    const expected = [_]Issue{
+        .{ .path = "name", .message = "is required" },
+        .{ .path = "address.number", .message = "is required" },
+    };
+    try testing.expectEqual(expected.len, diag.issues().len);
+    for (expected, diag.issues()) |e, actual| {
+        try testing.expectEqualStrings(e.path, actual.path);
+        try testing.expectEqualStrings(e.message, actual.message);
+    }
+}
+
+test "missing nested schema is reported as required" {
+    var diag = try User.validate(testing.allocator, .{ .name = "Ana", .age = @as(u8, 30) });
+    defer diag.deinit();
+    try testing.expectEqual(@as(usize, 1), diag.issues().len);
+    try testing.expectEqualStrings("address", diag.issues()[0].path);
+    try testing.expectEqualStrings("is required", diag.issues()[0].message);
 }
 
 test "custom validator type can be used in a schema" {
