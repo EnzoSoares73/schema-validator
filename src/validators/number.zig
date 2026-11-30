@@ -1,7 +1,10 @@
 const std = @import("std");
 const fmt = std.fmt.comptimePrint;
 const diagnostics = @import("../diagnostics.zig");
+const validator = @import("../validator.zig");
+const Result = @import("../result.zig").Result;
 const Diagnostics = diagnostics.Diagnostics;
+const Path = diagnostics.Path;
 const Error = diagnostics.Error;
 
 pub fn NumberConfig(comptime T: type) type {
@@ -35,6 +38,65 @@ fn fmtNum(comptime F: ?type, comptime x: anytype) []const u8 {
     return std.fmt.comptimePrint("{d}", .{@as(f128, x)});
 }
 
+const ConvertError = error{ NotANumber, NotAnInteger, OutOfRange };
+
+fn intFromFloat(comptime T: type, x: f128) ConvertError!T {
+    if (!std.math.isFinite(x)) return error.OutOfRange;
+    if (@trunc(x) != x) return error.NotAnInteger;
+    const lo: f128 = std.math.minInt(T);
+    const hi_exclusive: f128 = std.math.maxInt(T) + 1;
+    if (x < lo or x >= hi_exclusive) return error.OutOfRange;
+    return @intFromFloat(x);
+}
+
+fn floatFromFloat(comptime T: type, x: f128) ConvertError!T {
+    if (!std.math.isFinite(x) or @abs(x) > std.math.floatMax(T)) return error.OutOfRange;
+    return @floatCast(x);
+}
+
+fn fromFloat(comptime T: type, x: f128) ConvertError!T {
+    return switch (@typeInfo(T)) {
+        .int => intFromFloat(T, x),
+        else => floatFromFloat(T, x),
+    };
+}
+
+fn intFromJson(comptime T: type, node: std.json.Value) ConvertError!T {
+    return switch (node) {
+        .integer => |i| std.math.cast(T, i) orelse error.OutOfRange,
+        .float => |x| intFromFloat(T, x),
+        .number_string => |s| std.fmt.parseInt(T, s, 10) catch error.OutOfRange,
+        else => error.NotANumber,
+    };
+}
+
+fn floatFromJson(comptime T: type, node: std.json.Value) ConvertError!T {
+    return switch (node) {
+        .integer => |i| floatFromFloat(T, @floatFromInt(i)),
+        .float => |x| floatFromFloat(T, x),
+        .number_string => |s| floatFromFloat(T, std.fmt.parseFloat(f128, s) catch return error.NotANumber),
+        else => error.NotANumber,
+    };
+}
+
+fn fromNumber(comptime T: type, input: anytype) ConvertError!T {
+    const I = @TypeOf(input);
+    if (I == T) return input;
+    return switch (@typeInfo(I)) {
+        .comptime_int => if (@typeInfo(T) == .int)
+            (if (comptime input >= std.math.minInt(T) and input <= std.math.maxInt(T)) @as(T, input) else error.OutOfRange)
+        else
+            floatFromFloat(T, input),
+        .comptime_float => fromFloat(T, input),
+        .int => if (@typeInfo(T) == .int)
+            (std.math.cast(T, input) orelse error.OutOfRange)
+        else
+            floatFromFloat(T, @floatFromInt(input)),
+        .float => fromFloat(T, input),
+        else => @compileError("cannot convert " ++ @typeName(I) ++ " to " ++ @typeName(T)),
+    };
+}
+
 pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
     const F = switch (@typeInfo(T)) {
         .float, .comptime_float => f128,
@@ -54,36 +116,65 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
     if (config.min != null and config.max != null and config.min.? > config.max.?)
         @compileError(fmt("min ({s}) is greater than max ({s})", .{ fmtNum(F, config.min.?), fmtNum(F, config.max.?) }));
 
+    const range_message = if (typeBounds(T)) |b|
+        fmt("must be between {s} and {s}", .{ fmtNum(B, b.lo), fmtNum(B, b.hi) })
+    else
+        "";
+
     const min: ?T = if (config.min) |m| m else null;
     const max: ?T = if (config.max) |m| m else null;
 
     return struct {
         const Self = @This();
-        pub const Value = T;
+        pub const Type = T;
         pub const required = config.required;
 
-        pub fn validate(allocator: std.mem.Allocator, value: ?T) Error!Diagnostics {
-            var diag: Diagnostics = .init(allocator);
-            errdefer diag.deinit();
-            try Self.collect(value, "", &diag);
-            return diag;
+        pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
+            return validator.validate(Self, allocator, input);
         }
 
-        pub fn collect(maybe_value: ?T, comptime path: []const u8, diag: *Diagnostics) Error!void {
-            const value = maybe_value orelse {
-                if (config.required) try diag.add(.{ .path = path, .message = diagnostics.required_message });
-                return;
+        pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
+            return validator.parseJson(Self, allocator, input);
+        }
+
+        pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
+            _ = arena;
+            return convertAndCheck(fromNumber(T, input), path, diag);
+        }
+
+        fn check(value: T, path: *const Path, diag: *Diagnostics) Error!void {
+            if (min) |m| if (value < m) try diag.add(path, min_message);
+            if (max) |m| if (value > m) try diag.add(path, max_message);
+            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, message);
+        }
+
+        pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?T {
+            _ = arena;
+            return convertAndCheck(switch (@typeInfo(T)) {
+                .int => intFromJson(T, node),
+                .float => floatFromJson(T, node),
+                else => @compileError("cannot parse JSON into " ++ @typeName(T)),
+            }, path, diag);
+        }
+
+        fn convertAndCheck(converted: ConvertError!T, path: *const Path, diag: *Diagnostics) Error!?T {
+            const value = converted catch |err| {
+                try diag.add(path, switch (err) {
+                    error.NotANumber => diagnostics.number_message,
+                    error.NotAnInteger => diagnostics.integer_message,
+                    error.OutOfRange => range_message,
+                });
+                return null;
             };
-            if (min) |m| if (value < m) try diag.add(.{ .path = path, .message = min_message });
-            if (max) |m| if (value > m) try diag.add(.{ .path = path, .message = max_message });
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(.{ .path = path, .message = message });
+            try check(value, path, diag);
+            return value;
         }
     };
 }
 
 const testing = std.testing;
 
-fn expectMessages(comptime V: type, value: ?V.Value, expected: []const []const u8) !void {
+fn expectMessages(comptime V: type, value: ?V.Type, expected: []const []const u8) !void {
     var diag = try V.validate(testing.allocator, value);
     defer diag.deinit();
     try testing.expectEqual(expected.len, diag.issues().len);
@@ -156,17 +247,82 @@ test "optional: null is accepted and skips other checks" {
     try expectMessages(N, 12, &.{});
 }
 
-test "collect uses the given path" {
-    var diag: Diagnostics = .init(testing.allocator);
-    defer diag.deinit();
-    try Number(u8, .{ .min = 5 }).collect(1, "user.age", &diag);
+test "fromValue uses the given path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostics = .init(arena.allocator());
+    const user = Path.root.field("user");
+    const age = user.field("age");
+    try testing.expectEqual(@as(?u8, 1), try Number(u8, .{ .min = 5 }).fromValue(arena.allocator(), 1, &age, &diag));
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("user.age", diag.issues()[0].path);
 }
 
-test "Value is the number type" {
-    try testing.expectEqual(u8, Number(u8, .{}).Value);
-    try testing.expectEqual(f32, Number(f32, .{}).Value);
+test "validate returns the value" {
+    const N = Number(u8, .{ .min = 5 });
+    var ok = try N.validate(testing.allocator, 7);
+    defer ok.deinit();
+    try testing.expectEqual(@as(?u8, 7), ok.value);
+    var bad = try N.validate(testing.allocator, 3);
+    defer bad.deinit();
+    try testing.expectEqual(@as(?u8, null), bad.value);
+}
+
+test "validate accepts any input that coerces to the type" {
+    var result = try Number(u16, .{}).validate(testing.allocator, @as(u8, 200));
+    defer result.deinit();
+    try testing.expectEqual(@as(?u16, 200), result.value);
+}
+
+fn expectFromValue(comptime T: type, input: anytype, expected: ?T, message: ?[]const u8) !void {
+    var result = try Number(T, .{}).validate(testing.allocator, input);
+    defer result.deinit();
+    try testing.expectEqual(expected, result.value);
+    if (message) |m| {
+        try testing.expectEqual(@as(usize, 1), result.issues().len);
+        try testing.expectEqualStrings(m, result.issues()[0].message);
+    } else try testing.expect(result.isValid());
+}
+
+test "validate converts numbers with the same rules as JSON" {
+    try expectFromValue(u8, 255, 255, null);
+    try expectFromValue(u8, 300, null, "must be between 0 and 255");
+    try expectFromValue(u8, -1, null, "must be between 0 and 255");
+    try expectFromValue(u8, @as(u32, 300), null, "must be between 0 and 255");
+    try expectFromValue(i8, @as(i64, -128), -128, null);
+    try expectFromValue(u8, 2.0, 2, null);
+    try expectFromValue(u8, 2.5, null, diagnostics.integer_message);
+    try expectFromValue(u8, @as(f64, 256), null, "must be between 0 and 255");
+    try expectFromValue(u8, std.math.nan(f32), null, "must be between 0 and 255");
+    try expectFromValue(f32, 1, 1, null);
+    try expectFromValue(f32, @as(u64, 1 << 40), 1 << 40, null);
+    try expectFromValue(f32, @as(f64, 1e39), null, "must be between -3.4028235e38 and 3.4028235e38");
+    try expectFromValue(f32, 1e39, null, "must be between -3.4028235e38 and 3.4028235e38");
+    try expectFromValue(f16, std.math.inf(f64), null, "must be between -65504 and 65504");
+    try expectFromValue(f64, @as(f16, 0.5), 0.5, null);
+}
+
+test "parseJson on a bare number" {
+    const N = Number(u8, .{ .max = 10 });
+    var ok = try N.parseJson(testing.allocator, "7");
+    defer ok.deinit();
+    try testing.expectEqual(@as(?u8, 7), ok.value);
+    var bad = try N.parseJson(testing.allocator, "11");
+    defer bad.deinit();
+    try testing.expectEqual(@as(?u8, null), bad.value);
+    try testing.expectEqualStrings("must be at most 10", bad.issues()[0].message);
+}
+
+test "optional at the root: null is valid with no value" {
+    var result = try Number(u8, .{ .required = false }).validate(testing.allocator, null);
+    defer result.deinit();
+    try testing.expect(result.isValid());
+    try testing.expectEqual(@as(?u8, null), result.value);
+}
+
+test "Type is the number type" {
+    try testing.expectEqual(u8, Number(u8, .{}).Type);
+    try testing.expectEqual(f32, Number(f32, .{}).Type);
 }
 
 test "typeBounds" {
@@ -190,6 +346,69 @@ test "fmtNum" {
     try testing.expectEqualStrings("1e40", comptime fmtNum(f128, 1e40));
     try testing.expectEqualStrings("1e-5", comptime fmtNum(f128, 1e-5));
     try testing.expectEqualStrings("3.4028235e38", comptime fmtNum(f32, std.math.floatMax(f32)));
+}
+
+fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, messages: []const []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const node = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    var diag: Diagnostics = .init(a);
+    try testing.expectEqual(expected, try V.fromJson(a, node, &Path.root, &diag));
+    try testing.expectEqual(messages.len, diag.issues().len);
+    for (messages, diag.issues()) |message, issue| try testing.expectEqualStrings(message, issue.message);
+}
+
+test "fromJson converts integers" {
+    try expectJson(Number(u8, .{}), "0", 0, &.{});
+    try expectJson(Number(u8, .{}), "255", 255, &.{});
+    try expectJson(Number(i8, .{}), "-128", -128, &.{});
+    try expectJson(Number(u64, .{}), "18446744073709551615", std.math.maxInt(u64), &.{});
+    try expectJson(Number(i64, .{}), "-9223372036854775808", std.math.minInt(i64), &.{});
+}
+
+test "fromJson reports integers outside the type's range" {
+    try expectJson(Number(u8, .{}), "256", null, &.{"must be between 0 and 255"});
+    try expectJson(Number(u32, .{}), "-1", null, &.{"must be between 0 and 4294967295"});
+    try expectJson(Number(i8, .{}), "-129", null, &.{"must be between -128 and 127"});
+    try expectJson(Number(u64, .{}), "18446744073709551616", null, &.{"must be between 0 and 18446744073709551615"});
+    try expectJson(Number(u8, .{}), "1e400", null, &.{"must be between 0 and 255"});
+}
+
+test "fromJson accepts whole floats for integers" {
+    try expectJson(Number(u8, .{}), "2.0", 2, &.{});
+    try expectJson(Number(i8, .{}), "-1e2", -100, &.{});
+    try expectJson(Number(u8, .{}), "2.5", null, &.{diagnostics.integer_message});
+    try expectJson(Number(u8, .{}), "256.0", null, &.{"must be between 0 and 255"});
+    try expectJson(Number(u8, .{}), "-0.0", 0, &.{});
+    try expectJson(Number(u64, .{}), "1.8446744073709552e19", null, &.{"must be between 0 and 18446744073709551615"});
+}
+
+test "fromJson converts floats" {
+    try expectJson(Number(f64, .{}), "1.5", 1.5, &.{});
+    try expectJson(Number(f32, .{}), "3", 3, &.{});
+    try expectJson(Number(f32, .{}), "-2.25e2", -225, &.{});
+    try expectJson(Number(f32, .{}), "100000000000000000000", 1e20, &.{});
+}
+
+test "fromJson reports floats outside the type's range" {
+    try expectJson(Number(f32, .{}), "1e39", null, &.{"must be between -3.4028235e38 and 3.4028235e38"});
+    try expectJson(Number(f16, .{}), "-70000", null, &.{"must be between -65504 and 65504"});
+    try expectJson(Number(f64, .{}), "1e400", null, &.{"must be between -1.7976931348623157e308 and 1.7976931348623157e308"});
+}
+
+test "fromJson reports non-numbers" {
+    try expectJson(Number(u8, .{}), "\"5\"", null, &.{diagnostics.number_message});
+    try expectJson(Number(f32, .{}), "true", null, &.{diagnostics.number_message});
+    try expectJson(Number(u8, .{}), "[1]", null, &.{diagnostics.number_message});
+    try expectJson(Number(u8, .{}), "{}", null, &.{diagnostics.number_message});
+}
+
+test "fromJson validates the converted value" {
+    const N = Number(u8, .{ .min = 18, .@"test" = even });
+    try expectJson(N, "20", 20, &.{});
+    try expectJson(N, "17", 17, &.{ "must be at least 18", "must be even" });
+    try expectJson(N, "300", null, &.{"must be between 0 and 255"});
 }
 
 test "out of memory does not leak" {

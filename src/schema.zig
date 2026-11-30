@@ -1,32 +1,19 @@
 const std = @import("std");
 const diagnostics = @import("diagnostics.zig");
-const number = @import("validators/number.zig");
-const string = @import("validators/string.zig");
+const validator = @import("validator.zig");
 
-pub const Error = diagnostics.Error;
-pub const Issue = diagnostics.Issue;
-pub const Diagnostics = diagnostics.Diagnostics;
+const isValidator = validator.isValidator;
+const isRequired = validator.isRequired;
+const Error = diagnostics.Error;
+const Issue = diagnostics.Issue;
+const Diagnostics = diagnostics.Diagnostics;
+const Path = diagnostics.Path;
+const Result = @import("result.zig").Result;
 
-pub const Number = number.Number;
-pub const NumberConfig = number.NumberConfig;
-pub const String = string.String;
-pub const StringConfig = string.StringConfig;
-
-fn joinPath(comptime prefix: []const u8, comptime name: []const u8) []const u8 {
-    return if (prefix.len == 0) name else prefix ++ "." ++ name;
-}
-
-fn isValidator(comptime V: type) bool {
-    return switch (@typeInfo(V)) {
-        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(V, "collect"),
-        else => false,
-    };
-}
-
-/// A validator is optional only if it declares `required = false`;
-/// validators without the declaration (nested schemas, custom ones) are required.
-fn isRequired(comptime V: type) bool {
-    return !@hasDecl(V, "required") or V.required;
+fn nullDefault(comptime T: type) *const anyopaque {
+    return &struct {
+        const value: ?T = null;
+    }.value;
 }
 
 pub fn Schema(comptime shape: anytype) type {
@@ -38,40 +25,71 @@ pub fn Schema(comptime shape: anytype) type {
     inline for (names) |name| {
         const V = @field(shape, name);
         if (@TypeOf(V) != type or !isValidator(V))
-            @compileError("field '" ++ name ++ "' must be a validator type (a type with a `collect` function)");
+            @compileError("field '" ++ name ++ "' must be a validator type (a type with `Type` and `fromValue` declarations)");
     }
 
     return struct {
         const Self = @This();
 
-        pub fn validate(allocator: std.mem.Allocator, value: anytype) Error!Diagnostics {
-            var diag: Diagnostics = .init(allocator);
-            errdefer diag.deinit();
-            try Self.collect(value, "", &diag);
-            return diag;
+        pub const Type = blk: {
+            var types: [names.len]type = undefined;
+            var attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
+            for (names, &types, &attrs) |name, *T, *attr| {
+                const V = @field(shape, name);
+                T.* = validator.SlotType(V, "field '" ++ name ++ "'");
+                attr.* = if (isRequired(V)) .{} else .{ .default_value_ptr = nullDefault(V.Type) };
+            }
+            break :blk @Struct(.auto, null, names, &types, &attrs);
+        };
+
+        pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
+            return validator.validate(Self, allocator, input);
         }
 
-        pub fn collect(value: anytype, comptime path: []const u8, diag: *Diagnostics) Error!void {
-            const Value = @TypeOf(value);
+        pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
+            return validator.parseJson(Self, allocator, input);
+        }
+
+        pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
+            const Input = @TypeOf(input);
+            if (@typeInfo(Input) == .pointer and @typeInfo(Input).pointer.size == .one)
+                return fromValue(arena, input.*, path, diag);
+
+            var out: Type = undefined;
+            var complete = true;
             inline for (names) |name| {
-                const V = @field(shape, name);
-                if (@hasField(Value, name)) {
-                    try V.collect(@field(value, name), comptime joinPath(path, name), diag);
-                } else if (comptime isRequired(V)) {
-                    try diag.add(.{ .path = comptime joinPath(path, name), .message = diagnostics.required_message });
-                }
+                const field_path = path.field(name);
+                const field_input = if (@hasField(Input, name)) @field(input, name) else null;
+                const field_value = try validator.fromValueSlot(@field(shape, name), "field '" ++ name ++ "'", arena, field_input, &field_path, diag);
+                if (field_value) |v| @field(out, name) = v else complete = false;
             }
+            return if (complete) out else null;
+        }
+
+        pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?Type {
+            const object = switch (node) {
+                .object => |o| o,
+                else => {
+                    try diag.add(path, diagnostics.object_message);
+                    return null;
+                },
+            };
+            var result: Type = undefined;
+            var complete = true;
+            inline for (names) |name| {
+                const field_path = path.field(name);
+                const field_value = try validator.fromJsonSlot(@field(shape, name), "field '" ++ name ++ "'", arena, object.get(name), &field_path, diag);
+                if (field_value) |v| @field(result, name) = v else complete = false;
+            }
+            return if (complete) result else null;
         }
     };
 }
 
-test {
-    _ = diagnostics;
-    _ = number;
-    _ = string;
-}
-
 const testing = std.testing;
+const Number = @import("validators/number.zig").Number;
+const String = @import("validators/string.zig").String;
+const Array = @import("validators/array.zig").Array;
 
 const Address = Schema(.{
     .number = Number(u32, .{ .min = 1 }),
@@ -84,12 +102,6 @@ const User = Schema(.{
     .address = Address,
 });
 
-test "joinPath" {
-    try testing.expectEqualStrings("a", comptime joinPath("", "a"));
-    try testing.expectEqualStrings("a.b", comptime joinPath("a", "b"));
-    try testing.expectEqualStrings("a.b.c", comptime joinPath("a.b", "c"));
-}
-
 test "isValidator" {
     try testing.expect(isValidator(Number(u8, .{})));
     try testing.expect(isValidator(String(.{})));
@@ -101,15 +113,44 @@ test "isValidator" {
     }));
 }
 
-test "valid value has no issues and allocates nothing" {
-    var diag = try User.validate(testing.failing_allocator, .{
+test "validate returns a typed value" {
+    var result = try User.validate(testing.allocator, .{
         .name = "Ana",
-        .age = @as(u8, 30),
-        .address = .{ .number = @as(u32, 10), .street = "Main St" },
+        .age = 30,
+        .address = .{ .number = 10, .street = "Main St" },
     });
-    defer diag.deinit();
-    try testing.expect(diag.isValid());
-    try testing.expectEqual(@as(usize, 0), diag.issues().len);
+    defer result.deinit();
+    try testing.expect(result.isValid());
+    const user: User.Type = result.value.?;
+    try testing.expectEqualStrings("Ana", user.name);
+    try testing.expectEqual(@as(u8, 30), user.age);
+    try testing.expectEqual(@as(u32, 10), user.address.number);
+}
+
+test "validate gives no value when there are issues" {
+    var result = try User.validate(testing.allocator, .{
+        .name = "Ana",
+        .age = 16,
+        .address = .{ .number = 10, .street = "Main St" },
+    });
+    defer result.deinit();
+    try testing.expect(result.value == null);
+}
+
+test "validate and parseJson agree" {
+    var from_value = try User.validate(testing.allocator, .{ .name = "A", .age = 300, .address = .{ .street = "" } });
+    defer from_value.deinit();
+    var from_json = try User.parseJson(testing.allocator,
+        \\{"name": "A", "age": 300, "address": {"street": ""}}
+    );
+    defer from_json.deinit();
+    try testing.expectEqual(@TypeOf(from_value), @TypeOf(from_json));
+    try expectIssues(&from_json, &.{
+        .{ .path = "name", .message = "must be at least 2 characters" },
+        .{ .path = "age", .message = "must be between 0 and 255" },
+        .{ .path = "address.number", .message = diagnostics.required_message },
+        .{ .path = "address.street", .message = "must be at least 1 character" },
+    });
 }
 
 test "collects every issue in field order with nested paths" {
@@ -171,10 +212,13 @@ test "empty schema accepts anything" {
     try testing.expect(diag.isValid());
 }
 
-test "collect prefixes nested paths" {
-    var diag: Diagnostics = .init(testing.allocator);
-    defer diag.deinit();
-    try Address.collect(.{ .number = @as(u32, 0), .street = "x" }, "user.home", &diag);
+test "fromValue prefixes nested paths" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostics = .init(arena.allocator());
+    const user = Path.root.field("user");
+    const home = user.field("home");
+    _ = try Address.fromValue(arena.allocator(), .{ .number = @as(u32, 0), .street = "x" }, &home, &diag);
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("user.home.number", diag.issues()[0].path);
 }
@@ -242,14 +286,334 @@ test "missing nested schema is reported as required" {
 
 test "custom validator type can be used in a schema" {
     const Even = struct {
-        pub fn collect(value: u8, comptime path: []const u8, diag: *Diagnostics) Error!void {
-            if (value % 2 != 0) try diag.add(.{ .path = path, .message = "must be even" });
+        pub const Type = u8;
+        pub fn fromValue(_: std.mem.Allocator, value: u8, path: *const Path, diag: *Diagnostics) Error!?u8 {
+            if (value % 2 != 0) try diag.add(path, "must be even");
+            return value;
         }
     };
     var diag = try Schema(.{ .n = Even }).validate(testing.allocator, .{ .n = @as(u8, 3) });
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("must be even", diag.issues()[0].message);
+}
+
+test "Type mirrors the schema's fields and types" {
+    const Profile = Schema(.{
+        .name = String(.{}),
+        .age = Number(u8, .{ .required = false }),
+        .score = Number(f32, .{}),
+    });
+    const info = @typeInfo(Profile.Type).@"struct";
+    try testing.expectEqual(@as(usize, 3), info.field_names.len);
+    try testing.expectEqualStrings("name", info.field_names[0]);
+    try testing.expectEqual([]const u8, info.field_types[0]);
+    try testing.expectEqualStrings("age", info.field_names[1]);
+    try testing.expectEqual(?u8, info.field_types[1]);
+    try testing.expectEqualStrings("score", info.field_names[2]);
+    try testing.expectEqual(f32, info.field_types[2]);
+}
+
+test "Type defaults optional fields to null" {
+    const Profile = Schema(.{
+        .name = String(.{}),
+        .nickname = String(.{ .required = false }),
+    });
+    const p: Profile.Type = .{ .name = "Ana" };
+    try testing.expectEqual(@as(?[]const u8, null), p.nickname);
+}
+
+test "Type nests schema values" {
+    try testing.expectEqual(Address.Type, @FieldType(User.Type, "address"));
+    const u: User.Type = .{
+        .name = "Ana",
+        .age = 30,
+        .address = .{ .number = 10, .street = "Main St" },
+    };
+    try testing.expectEqual(@as(u32, 10), u.address.number);
+}
+
+test "optional nested schema becomes an optional struct" {
+    const Optional = struct {
+        pub const Type = Address.Type;
+        pub const required = false;
+        pub const fromValue = Address.fromValue;
+    };
+    try testing.expectEqual(?Address.Type, @FieldType(Schema(.{ .home = Optional }).Type, "home"));
+}
+
+test "a Type can be validated by its own schema" {
+    const u: User.Type = .{
+        .name = "A",
+        .age = 30,
+        .address = .{ .number = 10, .street = "Main St" },
+    };
+    var diag = try User.validate(testing.allocator, u);
+    defer diag.deinit();
+    try testing.expectEqual(@as(usize, 1), diag.issues().len);
+    try testing.expectEqualStrings("name", diag.issues()[0].path);
+}
+
+test "empty schema has an empty Type" {
+    try testing.expectEqual(@as(usize, 0), @typeInfo(Schema(.{}).Type).@"struct".field_names.len);
+}
+
+fn expectIssues(result: anytype, expected: []const Issue) !void {
+    try testing.expectEqual(expected.len, result.issues().len);
+    for (expected, result.issues()) |e, actual| {
+        try testing.expectEqualStrings(e.path, actual.path);
+        try testing.expectEqualStrings(e.message, actual.message);
+    }
+}
+
+test "parseJson returns a typed value" {
+    var result = try User.parseJson(testing.allocator,
+        \\{"name": "Ana", "age": 30, "address": {"number": 10, "street": "Main St"}}
+    );
+    defer result.deinit();
+    try testing.expect(result.isValid());
+    const user: User.Type = result.value.?;
+    try testing.expectEqualStrings("Ana", user.name);
+    try testing.expectEqual(@as(u8, 30), user.age);
+    try testing.expectEqual(@as(u32, 10), user.address.number);
+    try testing.expectEqualStrings("Main St", user.address.street);
+}
+
+test "parseJson collects conversion and validation issues together" {
+    var result = try User.parseJson(testing.allocator,
+        \\{"name": "A", "age": 300, "address": {"number": "ten", "street": ""}}
+    );
+    defer result.deinit();
+    try testing.expect(result.value == null);
+    try expectIssues(&result, &.{
+        .{ .path = "name", .message = "must be at least 2 characters" },
+        .{ .path = "age", .message = "must be between 0 and 255" },
+        .{ .path = "address.number", .message = diagnostics.number_message },
+        .{ .path = "address.street", .message = "must be at least 1 character" },
+    });
+}
+
+test "parseJson gives no value when only validation fails" {
+    var result = try User.parseJson(testing.allocator,
+        \\{"name": "Ana", "age": 16, "address": {"number": 10, "street": "Main St"}}
+    );
+    defer result.deinit();
+    try testing.expect(result.value == null);
+    try expectIssues(&result, &.{.{ .path = "age", .message = "must be at least 18" }});
+}
+
+test "parseJson reports missing and null required fields" {
+    var result = try User.parseJson(testing.allocator,
+        \\{"name": null, "address": {"street": "Main St"}}
+    );
+    defer result.deinit();
+    try expectIssues(&result, &.{
+        .{ .path = "name", .message = diagnostics.required_message },
+        .{ .path = "age", .message = diagnostics.required_message },
+        .{ .path = "address.number", .message = diagnostics.required_message },
+    });
+}
+
+test "parseJson sets missing and null optional fields to null" {
+    const Profile = Schema(.{
+        .name = String(.{}),
+        .nickname = String(.{ .required = false, .min = 2 }),
+        .age = Number(u8, .{ .required = false }),
+    });
+    var result = try Profile.parseJson(testing.allocator,
+        \\{"name": "Ana", "nickname": null}
+    );
+    defer result.deinit();
+    const p = result.value.?;
+    try testing.expectEqual(@as(?[]const u8, null), p.nickname);
+    try testing.expectEqual(@as(?u8, null), p.age);
+}
+
+test "parseJson validates present optional fields" {
+    const Profile = Schema(.{ .nickname = String(.{ .required = false, .min = 2 }) });
+    var result = try Profile.parseJson(testing.allocator,
+        \\{"nickname": "A"}
+    );
+    defer result.deinit();
+    try expectIssues(&result, &.{.{ .path = "nickname", .message = "must be at least 2 characters" }});
+}
+
+test "parseJson ignores unknown keys" {
+    var result = try Address.parseJson(testing.allocator,
+        \\{"number": 1, "street": "Main St", "zip": "12345"}
+    );
+    defer result.deinit();
+    try testing.expect(result.value != null);
+}
+
+test "parseJson reports non-objects" {
+    var top = try User.parseJson(testing.allocator, "[1, 2]");
+    defer top.deinit();
+    try expectIssues(&top, &.{.{ .path = "", .message = diagnostics.object_message }});
+
+    var nested = try User.parseJson(testing.allocator,
+        \\{"name": "Ana", "age": 30, "address": "Main St"}
+    );
+    defer nested.deinit();
+    try expectIssues(&nested, &.{.{ .path = "address", .message = diagnostics.object_message }});
+}
+
+test "parseJson reports invalid JSON" {
+    const cases = [_][]const u8{ "", "{", "{\"name\": }", "{} extra", "{'a': 1}" };
+    for (cases) |input| {
+        var result = try User.parseJson(testing.allocator, input);
+        defer result.deinit();
+        try testing.expect(result.value == null);
+        try expectIssues(&result, &.{.{ .path = "", .message = diagnostics.invalid_json_message }});
+    }
+}
+
+test "parseJson reports duplicate keys" {
+    var result = try Address.parseJson(testing.allocator,
+        \\{"number": 1, "number": 2, "street": "x"}
+    );
+    defer result.deinit();
+    try expectIssues(&result, &.{.{ .path = "", .message = diagnostics.duplicate_key_message }});
+}
+
+test "parseJson result does not borrow from the input" {
+    const input = try testing.allocator.dupe(u8,
+        \\{"number": 1, "street": "Main St"}
+    );
+    var result = try Address.parseJson(testing.allocator, input);
+    defer result.deinit();
+    @memset(input, 'x');
+    testing.allocator.free(input);
+    try testing.expectEqualStrings("Main St", result.value.?.street);
+}
+
+test "parseJson out of memory at any point does not leak" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var ok = try User.parseJson(allocator,
+                \\{"name": "Ana", "age": 30, "address": {"number": 10, "street": "Main St"}}
+            );
+            ok.deinit();
+            var bad = try User.parseJson(allocator,
+                \\{"name": "A", "age": 300, "address": {"number": "ten"}}
+            );
+            bad.deinit();
+            var invalid = try User.parseJson(allocator, "{");
+            invalid.deinit();
+        }
+    }.run, .{});
+}
+
+const Customer = Schema(.{
+    .name = String(.{ .min = 1 }),
+    .tags = Array(String(.{ .min = 1 }), .{ .max = 3 }),
+    .addresses = Array(Address, .{ .min = 1 }),
+    .nicknames = Array(String(.{}), .{ .required = false }),
+});
+
+test "arrays in a schema: Type" {
+    try testing.expectEqual([]const []const u8, @FieldType(Customer.Type, "tags"));
+    try testing.expectEqual([]const Address.Type, @FieldType(Customer.Type, "addresses"));
+    try testing.expectEqual(?[]const []const u8, @FieldType(Customer.Type, "nicknames"));
+}
+
+test "arrays in a schema: validate reports indexed paths" {
+    const addresses = [_]Address.Type{
+        .{ .number = 1, .street = "Main St" },
+        .{ .number = 0, .street = "" },
+    };
+    var diag = try Customer.validate(testing.allocator, Customer.Type{
+        .name = "Ana",
+        .tags = &.{ "vip", "" },
+        .addresses = &addresses,
+    });
+    defer diag.deinit();
+    try expectIssues(&diag, &.{
+        .{ .path = "tags[1]", .message = "must be at least 1 character" },
+        .{ .path = "addresses[1].number", .message = "must be at least 1" },
+        .{ .path = "addresses[1].street", .message = "must be at least 1 character" },
+    });
+}
+
+test "arrays in a schema: validate with anonymous literals" {
+    var result = try Customer.validate(testing.allocator, .{
+        .name = "Ana",
+        .tags = .{"vip"},
+        .addresses = .{.{ .number = 1, .street = "Main St" }},
+        .nicknames = .{ "Aninha", "Nana" },
+    });
+    defer result.deinit();
+    const c = result.value.?;
+    try testing.expectEqualStrings("Main St", c.addresses[0].street);
+    try testing.expectEqualStrings("Nana", c.nicknames.?[1]);
+}
+
+test "arrays in a schema: parseJson" {
+    var result = try Customer.parseJson(testing.allocator,
+        \\{"name": "Ana", "tags": ["vip", "early"],
+        \\ "addresses": [{"number": 1, "street": "Main St"}, {"number": 2, "street": "Side St"}]}
+    );
+    defer result.deinit();
+    const c = result.value.?;
+    try testing.expectEqual(@as(usize, 2), c.tags.len);
+    try testing.expectEqualStrings("early", c.tags[1]);
+    try testing.expectEqualStrings("Side St", c.addresses[1].street);
+    try testing.expectEqual(@as(?[]const []const u8, null), c.nicknames);
+}
+
+test "arrays in a schema: parseJson reports indexed paths" {
+    var result = try Customer.parseJson(testing.allocator,
+        \\{"name": "Ana", "tags": ["a", "b", "", 4],
+        \\ "addresses": [{"number": 1, "street": "Main St"}, {"street": 5}, "home"]}
+    );
+    defer result.deinit();
+    try testing.expect(result.value == null);
+    try expectIssues(&result, &.{
+        .{ .path = "tags", .message = "must have at most 3 items" },
+        .{ .path = "tags[2]", .message = "must be at least 1 character" },
+        .{ .path = "tags[3]", .message = diagnostics.string_message },
+        .{ .path = "addresses[1].number", .message = diagnostics.required_message },
+        .{ .path = "addresses[1].street", .message = diagnostics.string_message },
+        .{ .path = "addresses[2]", .message = diagnostics.object_message },
+    });
+}
+
+test "top-level array paths start with an index" {
+    const Addresses = Array(Address, .{});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const node = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\[{"number": 0, "street": "x"}]
+    , .{});
+    var diag: Diagnostics = .init(arena.allocator());
+    try testing.expect(try Addresses.fromJson(arena.allocator(), node, &Path.root, &diag) != null);
+    try expectIssues(&diag, &.{.{ .path = "[0].number", .message = "must be at least 1" }});
+}
+
+test "optional nested schema value is unwrapped before validation" {
+    const Optional = struct {
+        pub const Type = Address.Type;
+        pub const required = false;
+        pub const fromValue = Address.fromValue;
+    };
+    const S = Schema(.{ .home = Optional });
+    var empty = try S.validate(testing.allocator, S.Type{});
+    defer empty.deinit();
+    try testing.expect(empty.isValid());
+    var bad = try S.validate(testing.allocator, S.Type{ .home = .{ .number = 0, .street = "x" } });
+    defer bad.deinit();
+    try expectIssues(&bad, &.{.{ .path = "home.number", .message = "must be at least 1" }});
+}
+
+test "parseJson with arrays out of memory at any point does not leak" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var result = try Customer.parseJson(allocator,
+                \\{"name": "Ana", "tags": ["a", "", 4], "addresses": [{"number": 0, "street": "x"}]}
+            );
+            result.deinit();
+        }
+    }.run, .{});
 }
 
 test "out of memory at any point does not leak" {

@@ -1,0 +1,23 @@
+const diagnostics = @import("diagnostics.zig");
+const number = @import("validators/number.zig");
+const string = @import("validators/string.zig");
+const array = @import("validators/array.zig");
+
+pub const Schema = @import("schema.zig").Schema;
+
+pub const Number = number.Number;
+pub const NumberConfig = number.NumberConfig;
+pub const String = string.String;
+pub const StringConfig = string.StringConfig;
+pub const Array = array.Array;
+pub const ArrayConfig = array.ArrayConfig;
+
+pub const Result = @import("result.zig").Result;
+pub const Diagnostics = diagnostics.Diagnostics;
+pub const Issue = diagnostics.Issue;
+pub const Path = diagnostics.Path;
+pub const Error = diagnostics.Error;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

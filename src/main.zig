@@ -1,25 +1,140 @@
 const std = @import("std");
-const schema = @import("schema.zig");
+const sv = @import("schema_validator");
 
-const User = schema.Schema(.{
-    .age = schema.Number(u8, .{ .min = 18, .required = false }),
-    .score = schema.Number(f32, .{ .min = 0, .max = 1 }),
+const Schema = sv.Schema;
+const Number = sv.Number;
+const String = sv.String;
+const Array = sv.Array;
+
+fn noSpaces(value: []const u8) ?[]const u8 {
+    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else "must not contain spaces";
+}
+
+fn unique(tags: []const []const u8) ?[]const u8 {
+    for (tags, 0..) |a, i| {
+        for (tags[i + 1 ..]) |b| if (std.mem.eql(u8, a, b)) return "must not contain duplicates";
+    }
+    return null;
+}
+
+const Address = Schema(.{
+    .street = String(.{ .min = 1 }),
+    .number = Number(u32, .{ .min = 1 }),
+    .zip = String(.{ .min = 5, .max = 9, .required = false }),
 });
+
+const User = Schema(.{
+    .username = String(.{ .min = 3, .max = 20, .@"test" = noSpaces }),
+    .age = Number(u8, .{ .min = 18 }),
+    .score = Number(f32, .{ .min = 0, .max = 1 }),
+    .nickname = String(.{ .required = false, .min = 2 }),
+    .tags = Array(String(.{ .min = 1 }), .{ .max = 5, .@"test" = unique }),
+    .addresses = Array(Address, .{ .min = 1 }),
+});
+
+const valid_json =
+    \\{
+    \\  "username": "ana_silva",
+    \\  "age": 30,
+    \\  "score": 0.85,
+    \\  "tags": ["admin", "early-adopter"],
+    \\  "addresses": [
+    \\    {"street": "Main St", "number": 10, "zip": "12345"},
+    \\    {"street": "Side St", "number": 2}
+    \\  ]
+    \\}
+;
+
+const invalid_json =
+    \\{
+    \\  "username": "a b",
+    \\  "age": 300,
+    \\  "score": "high",
+    \\  "nickname": "A",
+    \\  "tags": ["admin", "", "admin"],
+    \\  "addresses": [
+    \\    {"street": "Main St", "number": 0},
+    \\    {"number": 2.5, "zip": "1"},
+    \\    "home"
+    \\  ],
+    \\  "unknown": "ignored"
+    \\}
+;
 
 pub fn main() !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const user = .{ .score = @as(f32, 1.5) };
-    var result = try User.validate(allocator, user);
-    defer result.deinit();
+    std.debug.print("== 1. parseJson with valid input ==\n", .{});
+    {
+        var result = try User.parseJson(allocator, valid_json);
+        defer result.deinit();
+        try report(allocator, &result);
+    }
 
-    if (result.isValid()) {
-        std.debug.print("valid\n", .{});
+    std.debug.print("\n== 2. parseJson with invalid input ==\n", .{});
+    {
+        var result = try User.parseJson(allocator, invalid_json);
+        defer result.deinit();
+        try report(allocator, &result);
+    }
+
+    std.debug.print("\n== 3. parseJson with malformed JSON ==\n", .{});
+    {
+        var result = try User.parseJson(allocator, "{\"username\": ");
+        defer result.deinit();
+        try report(allocator, &result);
+    }
+
+    std.debug.print("\n== 4. validate a Zig value ==\n", .{});
+    {
+        var result = try User.validate(allocator, .{
+            .username = "carla",
+            .age = 42,
+            .score = 0.5,
+            .tags = .{"staff"},
+            .addresses = .{.{ .street = "Main St", .number = 10 }},
+        });
+        defer result.deinit();
+        try report(allocator, &result);
+    }
+
+    std.debug.print("\n== 5. validate an invalid Zig value ==\n", .{});
+    {
+        var result = try User.validate(allocator, .{
+            .username = "bob",
+            .age = 300,
+            .score = 0.5,
+            .tags = .{ "x", "x" },
+            .addresses = .{
+                .{ .street = "Main St", .number = 10 },
+                .{ .street = "", .number = 1.5, .zip = "123" },
+            },
+        });
+        defer result.deinit();
+        try report(allocator, &result);
+    }
+}
+
+fn report(allocator: std.mem.Allocator, result: *const sv.Result(User.Type)) !void {
+    const user = result.value orelse {
+        std.debug.print("{d} issue(s):\n", .{result.issues().len});
+        for (result.issues()) |issue| {
+            const path = if (issue.path.len == 0) "(root)" else issue.path;
+            std.debug.print("  {s}: {s}\n", .{ path, issue.message });
+        }
         return;
+    };
+
+    std.debug.print("valid: {s}, {d} years old, score {d}\n", .{ user.username, user.age, user.score });
+    std.debug.print("nickname: {s}\n", .{user.nickname orelse "(none)"});
+    for (user.tags) |tag| std.debug.print("tag: {s}\n", .{tag});
+    for (user.addresses, 0..) |address, i| {
+        std.debug.print("address[{d}]: {s} {d}, zip {s}\n", .{ i, address.street, address.number, address.zip orelse "(none)" });
     }
-    for (result.issues()) |issue| {
-        std.debug.print("{s}: {s}\n", .{ issue.path, issue.message });
-    }
+
+    const json = try std.json.Stringify.valueAlloc(allocator, user, .{ .emit_null_optional_fields = false });
+    defer allocator.free(json);
+    std.debug.print("as JSON: {s}\n", .{json});
 }

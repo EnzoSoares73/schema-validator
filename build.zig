@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const mod = b.addModule("schema_validator", .{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path("src/schema-validator.zig"),
         .target = target,
     });
 
