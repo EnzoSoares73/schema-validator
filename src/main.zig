@@ -6,6 +6,7 @@ const Number = sv.Number;
 const String = sv.String;
 const Array = sv.Array;
 const Boolean = sv.Boolean;
+const Ref = sv.Ref;
 
 fn noSpaces(value: []const u8) ?[]const u8 {
     return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else "must not contain spaces";
@@ -35,6 +36,15 @@ const User = Schema(.{
     .tags = Array(String(.{ .min = 1 }), .{ .max = 5, .@"test" = unique }),
     .addresses = Array(Address, .{ .min = 1 }),
     .billing = Schema(Address, .{ .required = false, .nullable = true }),
+}, .{});
+
+fn category() type {
+    return Category;
+}
+
+const Category = Schema(.{
+    .name = String(.{ .min = 1 }),
+    .children = Array(Ref(category, .{ .max_depth = 8 }), .{}),
 }, .{});
 
 const valid_json =
@@ -132,6 +142,31 @@ pub fn main() !void {
         defer result.deinit();
         try report(allocator, &result);
     }
+
+    std.debug.print("\n== 6. recursive schema ==\n", .{});
+    {
+        var result = try Category.parseJson(allocator,
+            \\{"name": "root", "children": [
+            \\  {"name": "books", "children": [{"name": "fiction", "children": []}]},
+            \\  {"name": "music", "children": []}
+            \\]}
+        );
+        defer result.deinit();
+        printCategory(result.value.?, 0);
+    }
+    {
+        var result = try Category.parseJson(allocator,
+            \\{"name": "root", "children": [{"name": "", "children": [{"name": "x", "children": "none"}]}]}
+        );
+        defer result.deinit();
+        for (result.issues()) |issue| std.debug.print("  {s}: {s}\n", .{ issue.path, issue.message });
+    }
+}
+
+fn printCategory(category_value: Category.Type, depth: usize) void {
+    for (0..depth) |_| std.debug.print("  ", .{});
+    std.debug.print("- {s}\n", .{category_value.name});
+    for (category_value.children) |child| printCategory(child.value.*, depth + 1);
 }
 
 fn report(allocator: std.mem.Allocator, result: *const sv.Result(User.Type)) !void {

@@ -12,10 +12,12 @@ pub const number_message = "must be a number";
 pub const boolean_message = "must be a boolean";
 pub const integer_message = "must be an integer";
 pub const array_message = "must be an array";
+pub const depth_message = "is nested too deeply";
 
 pub const Path = struct {
     parent: ?*const Path = null,
     segment: Segment = .root,
+    depth: usize = 0,
 
     pub const Segment = union(enum) {
         root,
@@ -26,11 +28,17 @@ pub const Path = struct {
     pub const root: Path = .{};
 
     pub fn field(self: *const Path, name: []const u8) Path {
-        return .{ .parent = self, .segment = .{ .field = name } };
+        return .{ .parent = self, .segment = .{ .field = name }, .depth = self.depth };
     }
 
     pub fn index(self: *const Path, i: usize) Path {
-        return .{ .parent = self, .segment = .{ .index = i } };
+        return .{ .parent = self, .segment = .{ .index = i }, .depth = self.depth };
+    }
+
+    pub fn deeper(self: *const Path) Path {
+        var path = self.*;
+        path.depth += 1;
+        return path;
     }
 
     pub fn format(self: *const Path, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -140,6 +148,17 @@ test "path formatting" {
     try expectPath("[0].id", &top_field);
     const nested = top.index(1);
     try expectPath("[0][1]", &nested);
+}
+
+test "deeper keeps the path and counts depth" {
+    const user = Path.root.field("user");
+    const tags = user.field("tags");
+    const deeper = tags.deeper();
+    try expectPath("user.tags", &deeper);
+    try testing.expectEqual(@as(usize, 1), deeper.depth);
+    const item = deeper.index(0);
+    try testing.expectEqual(@as(usize, 1), item.depth);
+    try expectPath("user.tags[0]", &item);
 }
 
 test "issues own their path strings" {

@@ -51,7 +51,7 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             for (names, &types, &attrs) |name, *T, *attr| {
                 const V = @field(fields, name);
                 T.* = validator.SlotType(V, "field '" ++ name ++ "'");
-                attr.* = if (isRequired(V)) .{} else .{ .default_value_ptr = nullDefault(V.Type) };
+                attr.* = if (isRequired(V) or validator.isRecursive(V)) .{} else .{ .default_value_ptr = nullDefault(V.Type) };
             }
             break :blk @Struct(.auto, null, names, &types, &attrs);
         };

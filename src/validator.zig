@@ -20,6 +20,12 @@ pub fn isNullable(comptime V: type) bool {
     return @hasDecl(V, "nullable") and V.nullable;
 }
 
+// A null default needs the field's type fully resolved, which a recursive edge can't
+// provide while its own schema is still being built.
+pub fn isRecursive(comptime V: type) bool {
+    return @hasDecl(V, "recursive") and V.recursive;
+}
+
 pub fn SlotType(comptime V: type, comptime what: []const u8) type {
     if (!@hasDecl(V, "Type"))
         @compileError(what ++ " has no `Type` declaration, so its type cannot be derived");
