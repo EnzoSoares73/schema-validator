@@ -20,6 +20,7 @@ pub const Array = array.Array;
 pub const ArrayConfig = array.ArrayConfig;
 
 pub const Result = @import("result.zig").Result;
+pub const LeakyResult = @import("result.zig").LeakyResult;
 pub const Diagnostics = diagnostics.Diagnostics;
 pub const Issue = diagnostics.Issue;
 pub const Path = diagnostics.Path;

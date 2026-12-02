@@ -24,3 +24,19 @@ pub fn Result(comptime T: type) type {
         }
     };
 }
+
+/// Everything lives in the caller's arena, so there is no `deinit`.
+pub fn LeakyResult(comptime T: type) type {
+    return struct {
+        value: ?T,
+        diagnostics: Diagnostics,
+
+        pub fn isValid(self: *const @This()) bool {
+            return self.diagnostics.isValid();
+        }
+
+        pub fn issues(self: *const @This()) []const Issue {
+            return self.diagnostics.issues();
+        }
+    };
+}

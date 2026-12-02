@@ -3,6 +3,7 @@ const fmt = std.fmt.comptimePrint;
 const diagnostics = @import("../diagnostics.zig");
 const validator = @import("../validator.zig");
 const Result = @import("../result.zig").Result;
+const LeakyResult = @import("../result.zig").LeakyResult;
 const Diagnostics = diagnostics.Diagnostics;
 const Error = diagnostics.Error;
 const Path = diagnostics.Path;
@@ -39,6 +40,14 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
 
         pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
             return validator.parseJson(Self, allocator, input);
+        }
+
+        pub fn validateLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
+            return validator.validateLeaky(Self, arena, input);
+        }
+
+        pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
+            return validator.parseJsonLeaky(Self, arena, input);
         }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {

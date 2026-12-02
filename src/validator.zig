@@ -1,6 +1,7 @@
 const std = @import("std");
 const diagnostics = @import("diagnostics.zig");
 const Result = @import("result.zig").Result;
+const LeakyResult = @import("result.zig").LeakyResult;
 const Diagnostics = diagnostics.Diagnostics;
 const Error = diagnostics.Error;
 const Path = diagnostics.Path;
@@ -107,54 +108,57 @@ pub fn fromFieldsSlot(comptime V: type, comptime what: []const u8, arena: std.me
     return fromTextSlot(V, what, arena, found, path, diag);
 }
 
-fn createArena(allocator: std.mem.Allocator) Error!*std.heap.ArenaAllocator {
-    const arena = try allocator.create(std.heap.ArenaAllocator);
-    arena.* = .init(allocator);
-    return arena;
-}
-
-fn destroyArena(arena: *std.heap.ArenaAllocator) void {
-    const allocator = arena.child_allocator;
-    arena.deinit();
-    allocator.destroy(arena);
-}
-
-fn finish(comptime V: type, arena: *std.heap.ArenaAllocator, diag: Diagnostics, slot: ?SlotType(V, "value")) Result(V.Type) {
+fn finish(comptime V: type, diag: Diagnostics, slot: ?SlotType(V, "value")) LeakyResult(V.Type) {
     const value: ?V.Type = if (!diag.isValid()) null else if (slot) |s| s else null;
-    return .{ .arena = arena, .value = value, .diagnostics = diag };
+    return .{ .value = value, .diagnostics = diag };
 }
 
-pub fn validate(comptime V: type, allocator: std.mem.Allocator, input: anytype) Error!Result(V.Type) {
-    const arena = try createArena(allocator);
-    errdefer destroyArena(arena);
-    const a = arena.allocator();
-    var diag: Diagnostics = .init(a);
-    const slot = try fromValueSlot(V, "value", a, input, &Path.root, &diag);
-    return finish(V, arena, diag, slot);
+pub fn validateLeaky(comptime V: type, arena: std.mem.Allocator, input: anytype) Error!LeakyResult(V.Type) {
+    var diag: Diagnostics = .init(arena);
+    const slot = try fromValueSlot(V, "value", arena, input, &Path.root, &diag);
+    return finish(V, diag, slot);
 }
 
-pub fn parseJson(comptime V: type, allocator: std.mem.Allocator, input: []const u8) Error!Result(V.Type) {
-    const arena = try createArena(allocator);
-    errdefer destroyArena(arena);
-    const a = arena.allocator();
-    var diag: Diagnostics = .init(a);
-    const node = std.json.parseFromSliceLeaky(std.json.Value, a, input, .{ .allocate = .alloc_always }) catch |err| {
+pub fn parseJsonLeaky(comptime V: type, arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(V.Type) {
+    var diag: Diagnostics = .init(arena);
+    const node = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{ .allocate = .alloc_always }) catch |err| {
         try diag.add(&Path.root, switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.DuplicateField => diagnostics.duplicate_key_message,
             else => diagnostics.invalid_json_message,
         });
-        return finish(V, arena, diag, null);
+        return finish(V, diag, null);
     };
-    const slot = try fromJsonSlot(V, "value", a, node, &Path.root, &diag);
-    return finish(V, arena, diag, slot);
+    const slot = try fromJsonSlot(V, "value", arena, node, &Path.root, &diag);
+    return finish(V, diag, slot);
+}
+
+pub fn parseFieldsLeaky(comptime V: type, arena: std.mem.Allocator, fields: anytype) Error!LeakyResult(V.Type) {
+    var diag: Diagnostics = .init(arena);
+    const value = try V.fromFields(arena, fields, &Path.root, &diag);
+    return finish(V, diag, value);
+}
+
+/// Runs a `*Leaky` function in an arena the returned `Result` owns.
+fn owned(comptime V: type, allocator: std.mem.Allocator, comptime leaky: anytype, input: anytype) Error!Result(V.Type) {
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    arena.* = .init(allocator);
+    errdefer {
+        arena.deinit();
+        allocator.destroy(arena);
+    }
+    const r = try leaky(V, arena.allocator(), input);
+    return .{ .arena = arena, .value = r.value, .diagnostics = r.diagnostics };
+}
+
+pub fn validate(comptime V: type, allocator: std.mem.Allocator, input: anytype) Error!Result(V.Type) {
+    return owned(V, allocator, validateLeaky, input);
+}
+
+pub fn parseJson(comptime V: type, allocator: std.mem.Allocator, input: []const u8) Error!Result(V.Type) {
+    return owned(V, allocator, parseJsonLeaky, input);
 }
 
 pub fn parseFields(comptime V: type, allocator: std.mem.Allocator, fields: anytype) Error!Result(V.Type) {
-    const arena = try createArena(allocator);
-    errdefer destroyArena(arena);
-    const a = arena.allocator();
-    var diag: Diagnostics = .init(a);
-    const value = try V.fromFields(a, fields, &Path.root, &diag);
-    return finish(V, arena, diag, value);
+    return owned(V, allocator, parseFieldsLeaky, fields);
 }

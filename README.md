@@ -105,6 +105,21 @@ defer result.deinit();
 Fields can only be `String`, `Number`, `Boolean`, an `Array` of those, or a custom validator
   with `fromText`. A nested `Schema` or `Ref` field does not compile.
 
+## Using your own arena
+
+`validate`, `parseJson` and `parseFields` each create an arena that the `Result` owns. Their
+`*Leaky` variants (`validateLeaky`, `parseJsonLeaky`, `parseFieldsLeaky`) allocate everything in
+the arena you pass and return a `LeakyResult` with no `deinit`. The value and issues live until
+you free that arena:
+
+```zig
+var arena: std.heap.ArenaAllocator = .init(allocator);
+defer arena.deinit();
+
+const result = try User.parseJsonLeaky(arena.allocator(), body);
+if (result.value) |user| { ... } else for (result.issues()) |issue| { ... }
+```
+
 ## Installation
 
 Requires Zig 0.17.1 or newer.

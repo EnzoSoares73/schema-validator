@@ -2,6 +2,7 @@ const std = @import("std");
 const diagnostics = @import("../diagnostics.zig");
 const validator = @import("../validator.zig");
 const Result = @import("../result.zig").Result;
+const LeakyResult = @import("../result.zig").LeakyResult;
 const Diagnostics = diagnostics.Diagnostics;
 const Path = diagnostics.Path;
 const Error = diagnostics.Error;
@@ -28,6 +29,14 @@ pub fn Boolean(comptime config: BooleanConfig) type {
 
         pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
             return validator.parseJson(Self, allocator, input);
+        }
+
+        pub fn validateLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
+            return validator.validateLeaky(Self, arena, input);
+        }
+
+        pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
+            return validator.parseJsonLeaky(Self, arena, input);
         }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {

@@ -9,6 +9,7 @@ const Issue = diagnostics.Issue;
 const Diagnostics = diagnostics.Diagnostics;
 const Path = diagnostics.Path;
 const Result = @import("result.zig").Result;
+const LeakyResult = @import("result.zig").LeakyResult;
 
 fn nullDefault(comptime T: type) *const anyopaque {
     return &struct {
@@ -64,9 +65,21 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             return validator.parseJson(Self, allocator, input);
         }
 
+        pub fn validateLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
+            return validator.validateLeaky(Self, arena, input);
+        }
+
+        pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
+            return validator.parseJsonLeaky(Self, arena, input);
+        }
+
         /// Validates name/value string pairs, such as query or path parameters.
         pub fn parseFields(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
             return validator.parseFields(Self, allocator, input);
+        }
+
+        pub fn parseFieldsLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
+            return validator.parseFieldsLeaky(Self, arena, input);
         }
 
         pub fn fromFields(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
@@ -740,6 +753,40 @@ test "parseFields out of memory at any point does not leak" {
                 .{ .name = "ids", .value = "300" },
             });
             result.deinit();
+        }
+    }.run, .{});
+}
+
+test "Leaky variants allocate in the caller's arena" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const from_json = try User.parseJsonLeaky(a,
+        \\{"name": "Ana", "age": 30, "address": {"number": 10, "street": "Main St"}}
+    );
+    try testing.expectEqualStrings("Main St", from_json.value.?.address.street);
+
+    const from_value = try User.validateLeaky(a, .{ .name = "A", .age = 30, .address = .{ .number = 1, .street = "x" } });
+    try testing.expect(from_value.value == null);
+    try expectIssues(&from_value, &.{.{ .path = "name", .message = "must be at least 2 characters" }});
+
+    const from_fields = try Query.parseFieldsLeaky(a, &[_]Field{.{ .name = "q", .value = "zig" }, .{ .name = "ids", .value = "7" }});
+    try testing.expectEqual(@as(u8, 7), from_fields.value.?.ids.?[0]);
+
+    const invalid = try User.parseJsonLeaky(a, "{");
+    try expectIssues(&invalid, &.{.{ .path = "", .message = diagnostics.invalid_json_message }});
+}
+
+test "Leaky variants out of memory return the error" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            _ = try User.parseJsonLeaky(arena.allocator(),
+                \\{"name": "A", "age": 300, "address": {"number": "ten"}}
+            );
+            _ = try Query.parseFieldsLeaky(arena.allocator(), &[_]Field{.{ .name = "ids", .value = "x" }});
         }
     }.run, .{});
 }
