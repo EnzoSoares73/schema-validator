@@ -255,8 +255,8 @@ test "default max_depth turns deep JSON into an issue, not a crash" {
     defer result.deinit();
     try testing.expectEqual(@as(usize, 1), result.issues().len);
     try testing.expectEqualStrings(diagnostics.depth_message, result.issues()[0].message);
-    // 64 levels are allowed, so the 65th "next" is the one reported.
-    try testing.expectEqual(@as(usize, 65 * "next.".len - 1), result.issues()[0].path.len);
+    const allowed = (RefConfig{}).max_depth;
+    try testing.expectEqual((allowed + 1) * "next.".len - 1, result.issues()[0].path.len);
 }
 
 test "JSON output skips the wrapper" {

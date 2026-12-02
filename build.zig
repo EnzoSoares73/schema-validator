@@ -4,9 +4,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const mvzr = b.dependency("mvzr", .{ .target = target, .optimize = optimize }).module("mvzr");
+
     const mod = b.addModule("schema_validator", .{
         .root_source_file = b.path("src/schema-validator.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "mvzr", .module = mvzr },
+        },
     });
 
     const exe = b.addExecutable(.{
@@ -37,6 +42,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/test.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "mvzr", .module = mvzr },
+            },
         }),
     });
 

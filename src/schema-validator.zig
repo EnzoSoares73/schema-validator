@@ -11,6 +11,7 @@ pub const Number = number.Number;
 pub const NumberConfig = number.NumberConfig;
 pub const String = string.String;
 pub const StringConfig = string.StringConfig;
+pub const RegexConfig = string.RegexConfig;
 pub const Boolean = boolean.Boolean;
 pub const BooleanConfig = boolean.BooleanConfig;
 pub const Ref = ref.Ref;

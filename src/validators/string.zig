@@ -1,4 +1,5 @@
 const std = @import("std");
+const mvzr = @import("mvzr");
 const fmt = std.fmt.comptimePrint;
 const diagnostics = @import("../diagnostics.zig");
 const validator = @import("../validator.zig");
@@ -7,11 +8,17 @@ const Diagnostics = diagnostics.Diagnostics;
 const Path = diagnostics.Path;
 const Error = diagnostics.Error;
 
+pub const RegexConfig = struct {
+    pattern: []const u8,
+    message: ?[]const u8 = null,
+};
+
 pub const StringConfig = struct {
     required: bool = true,
     nullable: bool = false,
     min: ?usize = null,
     max: ?usize = null,
+    regex: ?RegexConfig = null,
     @"test": ?*const fn (value: []const u8) ?[]const u8 = null,
 };
 
@@ -23,6 +30,8 @@ pub fn String(comptime config: StringConfig) type {
 
     const min_message = if (config.min) |m| fmt("must be at least {d} character{s}", .{ m, if (m == 1) "" else "s" }) else "";
     const max_message = if (config.max) |m| fmt("must be at most {d} character{s}", .{ m, if (m == 1) "" else "s" }) else "";
+    const regex_message = if (config.regex) |r| r.message orelse fmt("must match the pattern {s}", .{r.pattern}) else "";
+    const regex = if (config.regex) |r| compilePattern(r.pattern) else {};
 
     return struct {
         const Self = @This();
@@ -54,6 +63,7 @@ pub fn String(comptime config: StringConfig) type {
                     try diag.add(path, invalid_utf8_message);
                 }
             }
+            if (config.regex != null and !regex.isMatch(value)) try diag.add(path, regex_message);
             if (config.@"test") |t| if (t(value)) |message| try diag.add(path, message);
         }
 
@@ -70,6 +80,18 @@ pub fn String(comptime config: StringConfig) type {
             return value;
         }
     };
+}
+
+fn compilePattern(comptime pattern: []const u8) CompiledPattern(pattern) {
+    return CompiledPattern(pattern).compile(pattern) orelse
+        @compileError("invalid string pattern: " ++ pattern);
+}
+
+fn CompiledPattern(comptime pattern: []const u8) type {
+    @setEvalBranchQuota(1_000_000);
+    const ops, const sets = mvzr.resourcesNeeded(pattern);
+    if (ops == 0) @compileError("invalid string pattern: " ++ pattern);
+    return mvzr.SizedRegex(ops, sets);
 }
 
 const testing = std.testing;
@@ -145,6 +167,53 @@ test "custom test runs regardless of other failures" {
     try expectMessages(String(.{ .min = 1, .@"test" = noSpaces }), "\xff ", &.{ invalid_utf8_message, "must not contain spaces" });
 }
 
+test "pattern matches anywhere unless anchored" {
+    const S = String(.{ .regex = .{ .pattern = "[0-9]+" } });
+    try expectMessages(S, "abc123", &.{});
+    try expectMessages(S, "abc", &.{"must match the pattern [0-9]+"});
+
+    const Anchored = String(.{ .regex = .{ .pattern = "^[a-z]+$" } });
+    try expectMessages(Anchored, "hello", &.{});
+    try expectMessages(Anchored, "hello1", &.{"must match the pattern ^[a-z]+$"});
+    try expectMessages(Anchored, "", &.{"must match the pattern ^[a-z]+$"});
+}
+
+test "pattern supports classes, groups and alternation" {
+    const Email = String(.{ .regex = .{ .pattern = "^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$" } });
+    try expectMessages(Email, "ana.silva@example.com", &.{});
+    try expectMessages(Email, "ana@example.net", &.{"must match the pattern ^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$"});
+    try expectMessages(Email, "ana@examplexcom", &.{"must match the pattern ^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$"});
+}
+
+test "pattern anchors work on empty input" {
+    const S = String(.{ .regex = .{ .pattern = "^$" } });
+    try expectMessages(S, "", &.{});
+    try expectMessages(S, "a", &.{"must match the pattern ^$"});
+}
+
+test "pattern $ also matches before a single trailing newline" {
+    const S = String(.{ .regex = .{ .pattern = "^[a-z]+$" } });
+    try expectMessages(S, "hello\n", &.{});
+    try expectMessages(S, "hello\n\n", &.{"must match the pattern ^[a-z]+$"});
+}
+
+test "regex message replaces the default message" {
+    const S = String(.{ .regex = .{ .pattern = "^[A-Z]{2}$", .message = "must be a two-letter country code" } });
+    try expectMessages(S, "BR", &.{});
+    try expectMessages(S, "Brazil", &.{"must be a two-letter country code"});
+}
+
+test "pattern runs alongside the other checks, in order" {
+    const S = String(.{ .min = 5, .regex = .{ .pattern = "^[a-z]+$" }, .@"test" = noSpaces });
+    try expectMessages(S, "a b", &.{ "must be at least 5 characters", "must match the pattern ^[a-z]+$", "must not contain spaces" });
+    try expectMessages(S, "hello", &.{});
+}
+
+test "optional: null skips the pattern" {
+    try expectMessages(String(.{ .required = false, .regex = .{ .pattern = "^x$" } }), null, &.{});
+    try expectMessages(String(.{ .regex = .{ .pattern = "^x$" } }), null, &.{diagnostics.null_message});
+}
+
 test "not nullable by default: null is reported" {
     try expectMessages(String(.{}), null, &.{diagnostics.null_message});
     try expectMessages(String(.{ .min = 3, .@"test" = noSpaces }), null, &.{diagnostics.null_message});
@@ -201,6 +270,12 @@ test "fromJson validates the string" {
     const S = String(.{ .min = 3, .@"test" = noSpaces });
     try expectJson(S, "\"abc\"", "abc", &.{});
     try expectJson(S, "\"a \"", "a ", &.{ "must be at least 3 characters", "must not contain spaces" });
+}
+
+test "fromJson checks the pattern against the decoded string" {
+    const S = String(.{ .regex = .{ .pattern = "^caf\xc3\xa9$" } });
+    try expectJson(S, "\"caf\\u00e9\"", "café", &.{});
+    try expectJson(S, "\"cafe\"", "cafe", &.{"must match the pattern ^caf\xc3\xa9$"});
 }
 
 test "validate returns the value" {
