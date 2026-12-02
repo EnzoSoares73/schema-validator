@@ -54,6 +54,10 @@ pub fn String(comptime config: StringConfig) type {
             return value;
         }
 
+        pub fn fromText(arena: std.mem.Allocator, text: []const u8, path: *const Path, diag: *Diagnostics) Error!?Type {
+            return fromValue(arena, text, path, diag);
+        }
+
         fn check(value: []const u8, path: *const Path, diag: *Diagnostics) Error!void {
             if (config.min != null or config.max != null) {
                 if (std.unicode.utf8CountCodepoints(value)) |len| {
@@ -292,4 +296,12 @@ test "out of memory does not leak" {
             diag.deinit();
         }
     }.run, .{});
+}
+
+test "fromText takes the text as is" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostics = .init(arena.allocator());
+    try testing.expectEqualStrings("a b", (try String(.{ .min = 4 }).fromText(arena.allocator(), "a b", &Path.root, &diag)).?);
+    try testing.expectEqualStrings("must be at least 4 characters", diag.issues()[0].message);
 }

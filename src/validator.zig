@@ -74,6 +74,39 @@ pub fn fromJsonSlot(comptime V: type, comptime what: []const u8, arena: std.mem.
     return value;
 }
 
+pub fn fromTextSlot(comptime V: type, comptime what: []const u8, arena: std.mem.Allocator, text: ?[]const u8, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
+    if (!@hasDecl(V, "fromText"))
+        @compileError(what ++ " has no `fromText` function, so it cannot be parsed from text");
+    const present = text orelse return undefinedSlot(V, what, path, diag);
+    const value = try V.fromText(arena, present, path, diag) orelse return null;
+    return value;
+}
+
+pub fn fromFieldsSlot(comptime V: type, comptime what: []const u8, arena: std.mem.Allocator, fields: anytype, name: []const u8, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
+    if (comptime @hasDecl(V, "fromTexts")) {
+        var count: usize = 0;
+        for (fields) |f| count += @intFromBool(std.mem.eql(u8, f.name, name));
+        if (count == 0) return undefinedSlot(V, what, path, diag);
+        const texts = try arena.alloc([]const u8, count);
+        var i: usize = 0;
+        for (fields) |f| if (std.mem.eql(u8, f.name, name)) {
+            texts[i] = f.value;
+            i += 1;
+        };
+        const value = try V.fromTexts(arena, texts, path, diag) orelse return null;
+        return value;
+    }
+    var found: ?[]const u8 = null;
+    for (fields) |f| if (std.mem.eql(u8, f.name, name)) {
+        if (found != null) {
+            try diag.add(path, diagnostics.repeated_message);
+            return null;
+        }
+        found = f.value;
+    };
+    return fromTextSlot(V, what, arena, found, path, diag);
+}
+
 fn createArena(allocator: std.mem.Allocator) Error!*std.heap.ArenaAllocator {
     const arena = try allocator.create(std.heap.ArenaAllocator);
     arena.* = .init(allocator);
@@ -115,4 +148,13 @@ pub fn parseJson(comptime V: type, allocator: std.mem.Allocator, input: []const 
     };
     const slot = try fromJsonSlot(V, "value", a, node, &Path.root, &diag);
     return finish(V, arena, diag, slot);
+}
+
+pub fn parseFields(comptime V: type, allocator: std.mem.Allocator, fields: anytype) Error!Result(V.Type) {
+    const arena = try createArena(allocator);
+    errdefer destroyArena(arena);
+    const a = arena.allocator();
+    var diag: Diagnostics = .init(a);
+    const value = try V.fromFields(a, fields, &Path.root, &diag);
+    return finish(V, arena, diag, value);
 }

@@ -1,6 +1,6 @@
 .{
     .name = .schema_validator,
-    .version = "0.0.1",
+    .version = "0.0.2",
     .fingerprint = 0x961de6cb2a770967,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

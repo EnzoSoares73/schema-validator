@@ -80,6 +80,38 @@ fn floatFromJson(comptime T: type, node: std.json.Value) ConvertError!T {
     };
 }
 
+/// `[+-]digits[.digits][(e|E)[+-]digits]`: stricter than `std.fmt`, which also takes
+/// underscores, hex, "inf" and "nan".
+fn isDecimal(text: []const u8) bool {
+    var i: usize = 0;
+    if (i < text.len and (text[i] == '+' or text[i] == '-')) i += 1;
+    const int_start = i;
+    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+    if (i == int_start) return false;
+    if (i < text.len and text[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+        if (i == frac_start) return false;
+    }
+    if (i < text.len and (text[i] == 'e' or text[i] == 'E')) {
+        i += 1;
+        if (i < text.len and (text[i] == '+' or text[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+        if (i == exp_start) return false;
+    }
+    return i == text.len;
+}
+
+fn numberFromText(comptime T: type, text: []const u8) ConvertError!T {
+    if (!isDecimal(text)) return error.NotANumber;
+    if (@typeInfo(T) == .int) {
+        if (std.fmt.parseInt(T, text, 10)) |v| return v else |_| {}
+    }
+    return fromFloat(T, std.fmt.parseFloat(f128, text) catch return error.NotANumber);
+}
+
 fn fromNumber(comptime T: type, input: anytype) ConvertError!T {
     const I = @TypeOf(input);
     if (I == T) return input;
@@ -142,6 +174,11 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             _ = arena;
             return convertAndCheck(fromNumber(T, input), path, diag);
+        }
+
+        pub fn fromText(arena: std.mem.Allocator, text: []const u8, path: *const Path, diag: *Diagnostics) Error!?Type {
+            _ = arena;
+            return convertAndCheck(numberFromText(T, text), path, diag);
         }
 
         fn check(value: T, path: *const Path, diag: *Diagnostics) Error!void {
@@ -437,4 +474,40 @@ test "out of memory does not leak" {
             diag.deinit();
         }
     }.run, .{});
+}
+
+fn expectText(comptime V: type, text: []const u8, expected: ?V.Type, messages: []const []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostics = .init(arena.allocator());
+    try testing.expectEqual(expected, try V.fromText(arena.allocator(), text, &Path.root, &diag));
+    try testing.expectEqual(messages.len, diag.issues().len);
+    for (messages, diag.issues()) |message, issue| try testing.expectEqualStrings(message, issue.message);
+}
+
+test "fromText converts decimal strings" {
+    try expectText(Number(u8, .{}), "0", 0, &.{});
+    try expectText(Number(u8, .{}), "+255", 255, &.{});
+    try expectText(Number(i8, .{}), "-128", -128, &.{});
+    try expectText(Number(u8, .{}), "2.0", 2, &.{});
+    try expectText(Number(u16, .{}), "1e3", 1000, &.{});
+    try expectText(Number(u64, .{}), "18446744073709551615", std.math.maxInt(u64), &.{});
+    try expectText(Number(f64, .{}), "-2.25E2", -225, &.{});
+    try expectText(Number(f32, .{}), "0.5", 0.5, &.{});
+}
+
+test "fromText reports values outside the type" {
+    try expectText(Number(u8, .{}), "256", null, &.{"must be between 0 and 255"});
+    try expectText(Number(u8, .{}), "-1", null, &.{"must be between 0 and 255"});
+    try expectText(Number(u64, .{}), "18446744073709551616", null, &.{"must be between 0 and 18446744073709551615"});
+    try expectText(Number(u8, .{}), "2.5", null, &.{diagnostics.integer_message});
+    try expectText(Number(f16, .{}), "1e400", null, &.{"must be between -65504 and 65504"});
+    try expectText(Number(u8, .{ .min = 10 }), "3", 3, &.{"must be at least 10"});
+}
+
+test "fromText rejects anything that is not a plain decimal" {
+    for ([_][]const u8{ "", " 1", "1 ", "1_000", "0x10", "inf", "nan", "-", "1.", ".5", "1e", "1e+", "abc", "++1" }) |text| {
+        try expectText(Number(u32, .{}), text, null, &.{diagnostics.number_message});
+        try expectText(Number(f64, .{}), text, null, &.{diagnostics.number_message});
+    }
 }

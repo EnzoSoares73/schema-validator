@@ -13,6 +13,7 @@ pub const boolean_message = "must be a boolean";
 pub const integer_message = "must be an integer";
 pub const array_message = "must be an array";
 pub const depth_message = "is nested too deeply";
+pub const repeated_message = "must not be repeated";
 
 pub const Path = struct {
     parent: ?*const Path = null,

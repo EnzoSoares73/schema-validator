@@ -64,6 +64,22 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             return validator.parseJson(Self, allocator, input);
         }
 
+        /// Validates name/value string pairs, such as query or path parameters.
+        pub fn parseFields(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
+            return validator.parseFields(Self, allocator, input);
+        }
+
+        pub fn fromFields(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
+            var out: Type = undefined;
+            var complete = true;
+            inline for (names) |name| {
+                const field_path = path.field(name);
+                const field_value = try validator.fromFieldsSlot(@field(fields, name), "field '" ++ name ++ "'", arena, input, name, &field_path, diag);
+                if (field_value) |v| @field(out, name) = v else complete = false;
+            }
+            return if (complete) out else null;
+        }
+
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             const Input = @TypeOf(input);
             if (@typeInfo(Input) == .pointer and @typeInfo(Input).pointer.size == .one)
@@ -656,6 +672,76 @@ test "parseJson result does not borrow from the input" {
     @memset(input, 'x');
     testing.allocator.free(input);
     try testing.expectEqualStrings("Main St", result.value.?.street);
+}
+
+const Field = struct { name: []const u8, value: []const u8 };
+
+const Query = Schema(.{
+    .q = String(.{ .min = 1 }),
+    .page = Number(u32, .{ .required = false, .min = 1 }),
+    .exact = Boolean(.{ .required = false }),
+    .tags = Array(String(.{}), .{ .required = false, .max = 2 }),
+    .ids = Array(Number(u8, .{}), .{ .required = false }),
+}, .{});
+
+test "parseFields converts strings to the schema's types" {
+    var result = try Query.parseFields(testing.allocator, &[_]Field{
+        .{ .name = "q", .value = "zig" },
+        .{ .name = "tags", .value = "a" },
+        .{ .name = "page", .value = "3" },
+        .{ .name = "unknown", .value = "ignored" },
+        .{ .name = "tags", .value = "b" },
+        .{ .name = "exact", .value = "true" },
+    });
+    defer result.deinit();
+    const q = result.value.?;
+    try testing.expectEqualStrings("zig", q.q);
+    try testing.expectEqual(@as(?u32, 3), q.page);
+    try testing.expectEqual(@as(?bool, true), q.exact);
+    try testing.expectEqual(@as(usize, 2), q.tags.?.len);
+    try testing.expectEqualStrings("b", q.tags.?[1]);
+    try testing.expectEqual(@as(?[]const u8, null), q.ids);
+}
+
+test "parseFields reports missing, repeated and invalid values" {
+    var result = try Query.parseFields(testing.allocator, &[_]Field{
+        .{ .name = "page", .value = "0" },
+        .{ .name = "exact", .value = "yes" },
+        .{ .name = "exact", .value = "no" },
+        .{ .name = "tags", .value = "a" },
+        .{ .name = "tags", .value = "b" },
+        .{ .name = "tags", .value = "c" },
+        .{ .name = "ids", .value = "1" },
+        .{ .name = "ids", .value = "x" },
+    });
+    defer result.deinit();
+    try testing.expect(result.value == null);
+    try expectIssues(&result, &.{
+        .{ .path = "q", .message = diagnostics.required_message },
+        .{ .path = "page", .message = "must be at least 1" },
+        .{ .path = "exact", .message = diagnostics.repeated_message },
+        .{ .path = "tags", .message = "must have at most 2 items" },
+        .{ .path = "ids[1]", .message = diagnostics.number_message },
+    });
+}
+
+test "parseFields accepts an empty list" {
+    var result = try Schema(.{ .page = Number(u32, .{ .required = false }) }, .{}).parseFields(testing.allocator, &[_]Field{});
+    defer result.deinit();
+    try testing.expectEqual(@as(?u32, null), result.value.?.page);
+}
+
+test "parseFields out of memory at any point does not leak" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var result = try Query.parseFields(allocator, &[_]Field{
+                .{ .name = "page", .value = "x" },
+                .{ .name = "ids", .value = "1" },
+                .{ .name = "ids", .value = "300" },
+            });
+            result.deinit();
+        }
+    }.run, .{});
 }
 
 test "parseJson out of memory at any point does not leak" {

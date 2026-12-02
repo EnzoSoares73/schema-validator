@@ -90,6 +90,19 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
             return items;
         }
 
+        pub fn fromTexts(arena: std.mem.Allocator, texts: []const []const u8, path: *const Path, diag: *Diagnostics) Error!?Type {
+            try checkLength(texts.len, path, diag);
+            const items = try arena.alloc(Item, texts.len);
+            var complete = true;
+            for (texts, items, 0..) |text, *item, i| {
+                const item_path = path.index(i);
+                if (try validator.fromTextSlot(V, "array item", arena, text, &item_path, diag)) |v| item.* = v else complete = false;
+            }
+            if (!complete) return null;
+            try checkTest(items, path, diag);
+            return items;
+        }
+
         fn checkLength(len: usize, path: *const Path, diag: *Diagnostics) Error!void {
             if (config.min) |m| if (len < m) try diag.add(path, min_message);
             if (config.max) |m| if (len > m) try diag.add(path, max_message);

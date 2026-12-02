@@ -84,6 +84,27 @@ pub fn main() !void {
 
 ```
 
+## Strings: query and path parameters
+
+`parseFields` validates name/value string pairs, such as query or path parameters. It takes a
+slice of any struct with `name` and `value` fields and converts each value to the field's type:
+
+```zig
+const Search = Schema(.{
+    .q = String(.{ .min = 1 }),
+    .page = Number(u32, .{ .required = false, .min = 1 }),
+    .exact = Boolean(.{ .required = false }),
+    .tags = Array(String(.{}), .{ .required = false }),
+}, .{});
+
+// ?q=zig&page=2&tags=a&tags=b
+var result = try Search.parseFields(allocator, fields);
+defer result.deinit();
+```
+
+Fields can only be `String`, `Number`, `Boolean`, an `Array` of those, or a custom validator
+  with `fromText`. A nested `Schema` or `Ref` field does not compile.
+
 ## Installation
 
 Requires Zig 0.17.1 or newer.

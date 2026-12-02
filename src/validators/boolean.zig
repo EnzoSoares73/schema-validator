@@ -50,6 +50,17 @@ pub fn Boolean(comptime config: BooleanConfig) type {
             return value;
         }
 
+        /// Takes "true" or "false".
+        pub fn fromText(arena: std.mem.Allocator, text: []const u8, path: *const Path, diag: *Diagnostics) Error!?Type {
+            _ = arena;
+            const value = if (std.mem.eql(u8, text, "true")) true else if (std.mem.eql(u8, text, "false")) false else {
+                try diag.add(path, diagnostics.boolean_message);
+                return null;
+            };
+            try check(value, path, diag);
+            return value;
+        }
+
         fn check(value: bool, path: *const Path, diag: *Diagnostics) Error!void {
             if (config.equals) |e| if (value != e) try diag.add(path, equals_message);
             if (config.@"test") |t| if (t(value)) |message| try diag.add(path, message);
@@ -146,4 +157,21 @@ test "out of memory does not leak" {
             result.deinit();
         }
     }.run, .{});
+}
+
+fn expectText(comptime V: type, text: []const u8, expected: ?bool, messages: []const []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostics = .init(arena.allocator());
+    try testing.expectEqual(expected, try V.fromText(arena.allocator(), text, &Path.root, &diag));
+    try testing.expectEqual(messages.len, diag.issues().len);
+    for (messages, diag.issues()) |message, issue| try testing.expectEqualStrings(message, issue.message);
+}
+
+test "fromText takes true and false only" {
+    try expectText(Boolean(.{}), "true", true, &.{});
+    try expectText(Boolean(.{}), "false", false, &.{});
+    try expectText(Boolean(.{ .equals = true }), "false", false, &.{"must be true"});
+    for ([_][]const u8{ "", "1", "0", "TRUE", "yes", " true" }) |text|
+        try expectText(Boolean(.{}), text, null, &.{diagnostics.boolean_message});
 }
