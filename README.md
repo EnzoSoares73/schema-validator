@@ -1,0 +1,179 @@
+# schema-validator
+
+Comptime schema validation for Zig. You can validate JSON, struct or single values
+
+```zig
+const std = @import("std");
+const sv = @import("schema_validator");
+
+const Schema = sv.Schema;
+const Number = sv.Number;
+const String = sv.String;
+const Array = sv.Array;
+const Boolean = sv.Boolean;
+const Ref = sv.Ref;
+
+const User = Schema(.{
+    .username = String(.{ .min = 10, .max = 20 }),
+    .age = Number(u8, .{ .min = 18 }),
+    .tags = Array(String(.{ .max = 2 }), .{ .max = 1 }),
+}, .{});
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var result = try User.parseJson(allocator,
+        \\{ "username": "Alice", "age": 10, "tags": ["bob", "charles"]}
+    );
+    defer result.deinit();
+
+    if (result.value) |user| {
+        std.debug.print("Username: {s}\n", .{ user.username });
+        std.debug.print("Age: {s}\n", .{ user.age });
+    } else for (result.issues()) |issue| {
+        std.debug.print("{s}: {s}\n", .{ issue.path, issue.message });
+    }
+}
+
+```
+
+```
+username: must be at least 10 characters
+age: must be at least 18
+tags: must have at most 1 item
+tags[0]: must be at most 2 characters
+tags[1]: must be at most 2 characters
+```
+
+For structs:
+
+```zig
+const std = @import("std");
+const sv = @import("schema_validator");
+
+const Schema = sv.Schema;
+const Number = sv.Number;
+const String = sv.String;
+const Array = sv.Array;
+const Boolean = sv.Boolean;
+const Ref = sv.Ref;
+
+const User = Schema(.{
+    .username = String(.{ .min = 10, .max = 20 }),
+    .age = Number(u8, .{ .min = 18 }),
+    .tags = Array(String(.{ .max = 2 }), .{ .max = 1 }),
+}, .{});
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var result = try User.validate(allocator, .{ .username = "Alice", .age = 18 });
+    defer result.deinit();
+
+    if (result.value) |user| {
+        std.debug.print("Username: {s}\n", .{user.username});
+        std.debug.print("Age: {s}\n", .{user.age});
+    } else for (result.issues()) |issue| {
+        std.debug.print("{s}: {s}\n", .{ issue.path, issue.message });
+    }
+}
+
+```
+
+## Installation
+
+Requires Zig 0.17.1 or newer.
+
+```sh
+zig fetch --save git+https://github.com/EnzoSoares73/schema-validator.git
+```
+
+In `build.zig`:
+
+```zig
+const sv = b.dependency("schema_validator", .{ .target = target, .optimize = optimize });
+
+exe.root_module.addImport("schema_validator", sv.module("schema_validator"));
+```
+
+## Validators
+
+Every validator accepts `required` (default `true`) and `nullable` (default `false`).
+
+| Validator | Options |
+| --- | --- |
+| `String(config)` | `min`, `max` (length), `regex`, `test` |
+| `Number(T, config)` | `min`, `max`, `test`. `T` is any integer or float type, and values must fit in it |
+| `Boolean(config)` | `equals`, `test` |
+| `Array(Item, config)` | `min`, `max` (length), `test` (on the whole slice) |
+| `Schema(fields, config)` | nested object. `fields` can be a struct literal or another schema |
+| `Ref(func, config)` | lazy reference for recursive schemas, `max_depth` (default 16) |
+
+Fields that are not `required` become optionals in the output type. Unknown JSON keys are ignored.
+
+### Custom checks
+
+`test` takes a function that returns `null` when the value is valid, or an error message:
+
+```zig
+fn noSpaces(value: []const u8) ?[]const u8 {
+    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else "must not contain spaces";
+}
+
+const usernameValidator = String(.{ .@"test" = noSpaces }),
+```
+
+### Regex
+
+Patterns are compiled at comptime with [mvzr](https://github.com/mnemnion/mvzr):
+
+```zig
+const zipValidator = String(.{ .regex = .{ .pattern = "^[0-9]{5}$", .message = "must be a 5-digit zip" } }),
+```
+
+### Recursive schemas
+
+Due to how Zig's compilation work, you must create a helper function to be able have recursive schemas
+
+```zig
+fn category() type {
+    return Category;
+}
+
+const Category = Schema(.{
+    .name = String(.{ .min = 1 }),
+    .children = Array(Ref(category, .{ .max_depth = 8 }), .{}),
+}, .{});
+```
+
+A `Ref` field holds a pointer, so you read it as `child.value.*`.
+
+## API
+
+- `Schema.parseJson(allocator, json)` parses and validates a JSON string.
+- `Schema.validate(allocator, value)` validates a Zig value such as an anonymous struct literal.
+- `Schema.Type` is the output struct type.
+
+Both functions return `Result(S.Type)`:
+
+- `value: ?S.Type` is set only when validation succeeds
+- `isValid()`
+- `issues()` returns a `[]const Issue`, where each issue has a `path` and a `message`
+- `deinit()` frees everything, including `value`
+
+Malformed JSON is reported as an issue and does not return an error. The only error is `error.OutOfMemory`.
+
+## Development
+
+```sh
+zig build test   # run the tests
+zig build run    # run the example in src/main.zig
+```
+
+## License
+
+[MIT](LICENSE)
