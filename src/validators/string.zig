@@ -20,6 +20,7 @@ pub const StringConfig = struct {
     min: ?usize = null,
     max: ?usize = null,
     regex: ?RegexConfig = null,
+    one_of: ?[]const []const u8 = null,
     @"test": ?*const fn (value: []const u8) ?[]const u8 = null,
 };
 
@@ -33,6 +34,7 @@ pub fn String(comptime config: StringConfig) type {
     const max_message = if (config.max) |m| fmt("must be at most {d} character{s}", .{ m, if (m == 1) "" else "s" }) else "";
     const regex_message = if (config.regex) |r| r.message orelse fmt("must match the pattern {s}", .{r.pattern}) else "";
     const regex = if (config.regex) |r| compilePattern(r.pattern) else {};
+    const one_of_message = if (config.one_of) |options| oneOfMessage(options) else "";
 
     return struct {
         const Self = @This();
@@ -76,6 +78,7 @@ pub fn String(comptime config: StringConfig) type {
                     try diag.add(path, invalid_utf8_message);
                 }
             }
+            if (config.one_of) |options| if (!isOneOf(options, value)) try diag.add(path, one_of_message);
             if (config.regex != null and !regex.isMatch(value)) try diag.add(path, regex_message);
             if (config.@"test") |t| if (t(value)) |message| try diag.add(path, message);
         }
@@ -93,6 +96,18 @@ pub fn String(comptime config: StringConfig) type {
             return value;
         }
     };
+}
+
+fn oneOfMessage(comptime options: []const []const u8) []const u8 {
+    if (options.len == 0) @compileError("one_of must have at least one option");
+    comptime var message: []const u8 = "must be one of";
+    inline for (options, 0..) |option, i| message = message ++ (if (i == 0) " " else ", ") ++ fmt("\"{s}\"", .{option});
+    return message;
+}
+
+fn isOneOf(comptime options: []const []const u8, value: []const u8) bool {
+    inline for (options) |option| if (std.mem.eql(u8, option, value)) return true;
+    return false;
 }
 
 fn compilePattern(comptime pattern: []const u8) CompiledPattern(pattern) {
@@ -220,6 +235,36 @@ test "pattern runs alongside the other checks, in order" {
     const S = String(.{ .min = 5, .regex = .{ .pattern = "^[a-z]+$" }, .@"test" = noSpaces });
     try expectMessages(S, "a b", &.{ "must be at least 5 characters", "must match the pattern ^[a-z]+$", "must not contain spaces" });
     try expectMessages(S, "hello", &.{});
+}
+
+test "one_of accepts only the listed values" {
+    const S = String(.{ .one_of = &.{ "admin", "user", "guest" } });
+    try expectMessages(S, "admin", &.{});
+    try expectMessages(S, "guest", &.{});
+    try expectMessages(S, "Admin", &.{"must be one of \"admin\", \"user\", \"guest\""});
+    try expectMessages(S, "", &.{"must be one of \"admin\", \"user\", \"guest\""});
+}
+
+test "one_of with a single option" {
+    const S = String(.{ .one_of = &.{"yes"} });
+    try expectMessages(S, "yes", &.{});
+    try expectMessages(S, "no", &.{"must be one of \"yes\""});
+}
+
+test "one_of runs alongside the other checks, in order" {
+    const S = String(.{ .max = 3, .one_of = &.{ "a", "b" }, .regex = .{ .pattern = "^[a-z]+$" }, .@"test" = noSpaces });
+    try expectMessages(S, "x y Z", &.{ "must be at most 3 characters", "must be one of \"a\", \"b\"", "must match the pattern ^[a-z]+$", "must not contain spaces" });
+    try expectMessages(S, "b", &.{});
+}
+
+test "optional: null skips one_of" {
+    try expectMessages(String(.{ .required = false, .one_of = &.{"x"} }), null, &.{});
+}
+
+test "fromJson checks one_of against the decoded string" {
+    const S = String(.{ .one_of = &.{ "caf\xc3\xa9", "tea" } });
+    try expectJson(S, "\"caf\\u00e9\"", "café", &.{});
+    try expectJson(S, "\"coffee\"", "coffee", &.{"must be one of \"caf\xc3\xa9\", \"tea\""});
 }
 
 test "optional: null skips the pattern" {
