@@ -142,7 +142,7 @@ Every validator accepts `required` (default `true`) and `nullable` (default `fal
 
 | Validator | Options |
 | --- | --- |
-| `String(config)` | `min`, `max` (length), `one_of`, `regex`, `test` |
+| `String(config)` | `min`, `max` (length), `one_of`, `not_one_of`, `regex`, `test` |
 | `Number(T, config)` | `min`, `max`, `test`. `T` is any integer or float type, and values must fit in it |
 | `Boolean(config)` | `equals`, `test` |
 | `Array(Item, config)` | `min`, `max` (length), `test` (on the whole slice) |
@@ -163,12 +163,13 @@ fn noSpaces(value: []const u8) ?[]const u8 {
 const usernameValidator = String(.{ .@"test" = noSpaces }),
 ```
 
-### One of
+### One of / not one of
 
-Restricts a string to a fixed list of values:
+`one_of` restricts a string to a fixed list of values, and `not_one_of` rejects the listed values:
 
 ```zig
 const roleValidator = String(.{ .one_of = &.{ "admin", "user", "guest" } }),
+const usernameValidator = String(.{ .not_one_of = &.{ "root", "admin" } }),
 ```
 
 ### Regex
