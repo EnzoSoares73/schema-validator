@@ -162,3 +162,31 @@ pub fn parseJson(comptime V: type, allocator: std.mem.Allocator, input: []const 
 pub fn parseFields(comptime V: type, allocator: std.mem.Allocator, fields: anytype) Error!Result(V.Type) {
     return owned(V, allocator, parseFieldsLeaky, fields);
 }
+
+const Stringify = std.json.Stringify;
+
+/// The validator decides the JSON type: `[]const u8` is a string for `String`, an array for `Array(Number(u8, ...))`.
+pub fn writeJson(comptime V: type, value: V.Type, jw: *Stringify) Stringify.Error!void {
+    if (comptime @hasDecl(V, "writeJson")) return V.writeJson(value, jw);
+    return jw.write(value);
+}
+
+pub fn writeJsonSlot(comptime V: type, comptime what: []const u8, value: SlotType(V, what), jw: *Stringify) Stringify.Error!void {
+    if (comptime @typeInfo(SlotType(V, what)) == .optional and SlotType(V, what) != V.Type) {
+        const present = value orelse return jw.write(null);
+        return writeJson(V, present, jw);
+    }
+    return writeJson(V, value, jw);
+}
+
+pub fn stringify(comptime V: type, value: V.Type, options: Stringify.Options, writer: *std.Io.Writer) Stringify.Error!void {
+    var jw: Stringify = .{ .writer = writer, .options = options };
+    try writeJson(V, value, &jw);
+}
+
+pub fn stringifyAlloc(comptime V: type, allocator: std.mem.Allocator, value: V.Type, options: Stringify.Options) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    stringify(V, value, options, &out.writer) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}

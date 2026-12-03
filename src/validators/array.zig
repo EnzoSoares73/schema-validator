@@ -33,6 +33,13 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
         pub const Type = []const Item;
         pub const required = config.required;
         pub const nullable = config.nullable;
+        pub const ItemValidator = V;
+
+        pub fn writeJson(value: Type, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+            try jw.beginArray();
+            for (value) |v| try validator.writeJsonSlot(V, "array item", v, jw);
+            try jw.endArray();
+        }
 
         pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
             return validator.validate(Self, allocator, input);
@@ -48,6 +55,14 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
 
         pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
             return validator.parseJsonLeaky(Self, arena, input);
+        }
+
+        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+            return validator.stringify(Self, value, options, writer);
+        }
+
+        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
+            return validator.stringifyAlloc(Self, allocator, value, options);
         }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {

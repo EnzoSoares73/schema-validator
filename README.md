@@ -120,6 +120,30 @@ const result = try User.parseJsonLeaky(arena.allocator(), body);
 if (result.value) |user| { ... } else for (result.issues()) |issue| { ... }
 ```
 
+## Writing JSON
+
+`stringify` writes a value back as JSON, following the schema rather than the Zig types. This
+matters for `[]const u8`, which is a string for `String` but an array of numbers for
+`Array(Number(u8, ...))`. `std.json.Stringify` alone would write both as strings:
+
+```zig
+const Packet = Schema(.{
+    .name = String(.{}),
+    .bytes = Array(Number(u8, .{}), .{}),
+    .note = String(.{ .required = false }),
+}, .{});
+
+const json = try Packet.stringifyAlloc(allocator, .{ .name = "ping", .bytes = &.{ 1, 2 } }, .{});
+defer allocator.free(json);
+// {"name":"ping","bytes":[1,2],"note":null}
+```
+
+* Fields are written in declaration order, and null fields as `null`. Pass
+  `.{ .emit_null_optional_fields = false }` to leave them out.
+* `stringify(value, options, writer)` writes to a `*std.Io.Writer`; every validator has both.
+* A custom validator can declare `writeJson(value: Type, jw: *std.json.Stringify)` to choose its
+  JSON. Without one, its value is written as `std.json.Stringify` would write it.
+
 ## Installation
 
 Requires Zig 0.17.1 or newer.
@@ -192,7 +216,10 @@ A `Ref` field holds a pointer, so you read it as `child.value.*`.
 
 - `Schema.parseJson(allocator, json)` parses and validates a JSON string.
 - `Schema.validate(allocator, value)` validates a Zig value such as an anonymous struct literal.
+- `Schema.stringify(value, options, writer)` and `Schema.stringifyAlloc(allocator, value, options)`
+  write a value as JSON (see [Writing JSON](#writing-json)).
 - `Schema.Type` is the output struct type.
+- `Array(...).ItemValidator` is the validator of the array's items.
 
 Both functions return `Result(S.Type)`:
 

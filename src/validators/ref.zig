@@ -29,6 +29,10 @@ pub fn Ref(comptime get: fn () type, comptime config: RefConfig) type {
             }
         };
 
+        pub fn writeJson(value: Type, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+            return validator.writeJson(Target(), value.value.*, jw);
+        }
+
         fn Target() type {
             const V = get();
             if (!validator.isValidator(V))
@@ -50,6 +54,14 @@ pub fn Ref(comptime get: fn () type, comptime config: RefConfig) type {
 
         pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
             return validator.parseJsonLeaky(Self, arena, input);
+        }
+
+        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+            return validator.stringify(Self, value, options, writer);
+        }
+
+        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
+            return validator.stringifyAlloc(Self, allocator, value, options);
         }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
@@ -289,4 +301,14 @@ test "out of memory at any point does not leak" {
             result.deinit();
         }
     }.run, .{});
+}
+
+test "stringify writes recursive schemas through their refs" {
+    const leaf: Category.Type = .{ .name = "leaf", .children = &.{} };
+    const root: Category.Type = .{ .name = "root", .children = &.{.{ .value = &leaf }} };
+    const json = try Category.stringifyAlloc(testing.allocator, root, .{});
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(
+        \\{"name":"root","children":[{"name":"leaf","children":[]}]}
+    , json);
 }

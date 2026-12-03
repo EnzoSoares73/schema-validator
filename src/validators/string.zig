@@ -56,6 +56,14 @@ pub fn String(comptime config: StringConfig) type {
             return validator.parseJsonLeaky(Self, arena, input);
         }
 
+        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+            return validator.stringify(Self, value, options, writer);
+        }
+
+        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
+            return validator.stringifyAlloc(Self, allocator, value, options);
+        }
+
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             _ = arena;
             const value: Type = input;

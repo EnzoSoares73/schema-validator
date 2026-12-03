@@ -57,6 +57,22 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             break :blk @Struct(.auto, null, names, &types, &attrs);
         };
 
+        pub fn writeJson(value: Type, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+            try jw.beginObject();
+            inline for (names) |name| {
+                const field_value = @field(value, name);
+                const skip = if (comptime @typeInfo(@TypeOf(field_value)) == .optional)
+                    field_value == null and !jw.options.emit_null_optional_fields
+                else
+                    false;
+                if (!skip) {
+                    try jw.objectField(name);
+                    try validator.writeJsonSlot(@field(fields, name), "field '" ++ name ++ "'", field_value, jw);
+                }
+            }
+            try jw.endObject();
+        }
+
         pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
             return validator.validate(Self, allocator, input);
         }
@@ -71,6 +87,14 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
 
         pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
             return validator.parseJsonLeaky(Self, arena, input);
+        }
+
+        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+            return validator.stringify(Self, value, options, writer);
+        }
+
+        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
+            return validator.stringifyAlloc(Self, allocator, value, options);
         }
 
         /// Validates name/value string pairs, such as query or path parameters.
@@ -927,4 +951,74 @@ test "out of memory at any point does not leak" {
             diag.deinit();
         }
     }.run, .{});
+}
+
+fn expectJson(comptime V: type, value: V.Type, options: std.json.Stringify.Options, expected: []const u8) !void {
+    const json = try V.stringifyAlloc(testing.allocator, value, options);
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(expected, json);
+}
+
+test "stringify follows the validators, not the Zig types" {
+    const Bytes = Schema(.{
+        .text = String(.{}),
+        .bytes = Array(Number(u8, .{}), .{}),
+        .lines = Array(String(.{}), .{}),
+        .matrix = Array(Array(Number(u8, .{}), .{}), .{}),
+    }, .{});
+    try expectJson(Bytes, .{
+        .text = "hi",
+        .bytes = &.{ 1, 2 },
+        .lines = &.{ "a", "b" },
+        .matrix = &.{ &.{1}, &.{ 2, 3 } },
+    }, .{},
+        \\{"text":"hi","bytes":[1,2],"lines":["a","b"],"matrix":[[1],[2,3]]}
+    );
+}
+
+test "stringify writes nested schemas and nulls" {
+    const Profile = Schema(.{
+        .user = User,
+        .nickname = String(.{ .required = false }),
+        .manager = Number(u32, .{ .nullable = true }),
+        .active = Boolean(.{}),
+        .scores = Array(Number(u8, .{ .nullable = true }), .{}),
+    }, .{});
+    const value: Profile.Type = .{
+        .user = .{ .name = "Ana", .age = 30, .address = .{ .number = 1, .street = "Main" } },
+        .manager = null,
+        .active = true,
+        .scores = &.{ 7, null },
+    };
+    try expectJson(Profile, value, .{},
+        \\{"user":{"name":"Ana","age":30,"address":{"number":1,"street":"Main"}},"nickname":null,"manager":null,"active":true,"scores":[7,null]}
+    );
+    try expectJson(Profile, value, .{ .emit_null_optional_fields = false },
+        \\{"user":{"name":"Ana","age":30,"address":{"number":1,"street":"Main"}},"active":true,"scores":[7,null]}
+    );
+}
+
+test "stringify output parses back to the same value" {
+    const value: User.Type = .{ .name = "Bo", .age = 20, .address = .{ .number = 5, .street = "Elm" } };
+    const json = try User.stringifyAlloc(testing.allocator, value, .{});
+    defer testing.allocator.free(json);
+    var result = try User.parseJson(testing.allocator, json);
+    defer result.deinit();
+    try testing.expectEqualStrings("Bo", result.value.?.name);
+    try testing.expectEqual(@as(u32, 5), result.value.?.address.number);
+}
+
+test "a validator's own writeJson is used" {
+    const Hex = struct {
+        pub const Type = u8;
+        pub fn fromValue(_: std.mem.Allocator, value: u8, _: *const Path, _: *Diagnostics) Error!?u8 {
+            return value;
+        }
+        pub fn writeJson(value: u8, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+            try jw.print("\"0x{x:0>2}\"", .{value});
+        }
+    };
+    try expectJson(Schema(.{ .color = Hex }, .{}), .{ .color = 255 }, .{},
+        \\{"color":"0xff"}
+    );
 }
