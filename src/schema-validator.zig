@@ -27,6 +27,8 @@ pub const Code = diagnostics.Code;
 pub const Bound = diagnostics.Bound;
 pub const Range = diagnostics.Range;
 pub const Pattern = diagnostics.Pattern;
+pub const English = diagnostics.English;
+pub const Translated = diagnostics.Translated;
 pub const Path = diagnostics.Path;
 pub const Error = diagnostics.Error;
 

@@ -223,26 +223,54 @@ A `Ref` field holds a pointer, so you read it as `child.value.*`.
 
 ## Localization
 
-Issues carry a `Code` instead of a message, so you can write messages in any language by switching
-on it. The payload holds the limit that failed, such as the `3` in `.{ .min_length = 3 }`.
+Issues carry a `Code` instead of a message, so you can write messages in any language. A
+translator is any value with a `writeIssue` method. Pass it to `issue.formatWith` and print the
+result with `{f}`:
 
 ```zig
-fn writePortuguese(issue: sv.Issue, w: *std.Io.Writer) !void {
-    const field = if (issue.path.len == 0) "o valor" else issue.path;
-    switch (issue.code) {
-        .required => try w.print("{s} é obrigatório", .{field}),
-        .null_value => try w.print("{s} não pode ser nulo", .{field}),
-        .min_length => |n| try w.print("{s} deve ter pelo menos {d} caractere(s)", .{ field, n }),
-        .max_length => |n| try w.print("{s} deve ter no máximo {d} caractere(s)", .{ field, n }),
-        .min => |b| try w.print("{s} deve ser no mínimo {f}", .{ field, b }),
-        .max => |b| try w.print("{s} deve ser no máximo {f}", .{ field, b }),
-        .custom => |message| try w.print("{s}: {s}", .{ field, message }),
-        else => try w.print("{f}", .{issue}),
+const Portuguese = struct {
+    pub fn writeIssue(_: Portuguese, issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const field = if (issue.path.len == 0) "o valor" else issue.path;
+        switch (issue.code) {
+            .required => try w.print("{s} é obrigatório", .{field}),
+            .null_value => try w.print("{s} não pode ser nulo", .{field}),
+            .min_length => |n| try w.print("{s} deve ter pelo menos {d} caractere(s)", .{ field, n }),
+            .max_length => |n| try w.print("{s} deve ter no máximo {d} caractere(s)", .{ field, n }),
+            .min => |b| try w.print("{s} deve ser no mínimo {f}", .{ field, b }),
+            .max => |b| try w.print("{s} deve ser no máximo {f}", .{ field, b }),
+            .custom => |message| try w.print("{s}: {s}", .{ field, message }),
+            else => try sv.English.writeIssue(.{}, issue, w),
+        }
+    }
+};
+
+for (result.issues()) |issue| {
+    std.debug.print("{f}\n", .{issue.formatWith(Portuguese{})});
+}
+```
+
+The payload holds the limit that failed, such as the `3` in `.{ .min_length = 3 }`. A translator can
+hold state, such as a loaded message catalog, and you can pass it by pointer
+(`issue.formatWith(&catalog)`). `{f}` on a plain issue uses `sv.English`.
+
+The `else` branch falls back to English for codes you have not translated. If you leave it out, the
+compiler tells you when a new version of this library adds a code you have not handled.
+
+`issue.path` is the whole path as text, such as `addresses[1].street`. To relabel fields or write
+the path your own way, use `issue.segments`. Each one is a `sv.Path.Segment`, either `.{ .field = name }` or
+`.{ .index = i }`:
+
+```zig
+for (issue.segments, 0..) |segment, i| {
+    if (i > 0) try w.writeAll(" › ");
+    switch (segment) {
+        .field => |name| try w.writeAll(labels.get(name) orelse name),
+        .index => |n| try w.print("#{d}", .{n + 1}),
     }
 }
 ```
 
-The `else` branch falls back to the English message for codes you have not translated.
+The root value has no segments.
 
 Each validator reports these codes:
 
@@ -262,6 +290,79 @@ config's `message`. Both are written by you, so translate them where you write t
 `out_of_range` means the value does not fit in the number type; its payload has the type's `min`
 and `max`. `Bound` is `.{ .int = ... }` or `.{ .float = ... }` and formats with `{f}`.
 
+### With localizig
+
+[localizig](https://github.com/EnzoSoares73/localizig) generates typed translation tables from
+Zig files, so you can keep issue messages next to the rest of your app's translations.
+
+```sh
+zig fetch --save git+https://github.com/EnzoSoares73/localizig
+```
+
+In `build.zig`, import the module and register the `maketranslations` step:
+
+```zig
+const localizig = @import("localizig");
+
+const localizig_dep = b.dependency("localizig", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("localizig", localizig_dep.module("localizig"));
+
+_ = localizig.addMakeTranslations(b, .{});
+```
+
+Add one file per language in `localization/`, with a key for each code you want to translate:
+
+```zig
+// localization/pt-BR.zig
+pub const issue = struct {
+    pub const root = "o valor";
+    pub const required = "é obrigatório";
+    pub const null_value = "não pode ser nulo";
+    pub const min_length = "deve ter pelo menos {d} caractere(s)";
+    pub const max_length = "deve ter no máximo {d} caractere(s)";
+};
+```
+
+Run `zig build maketranslations` to generate `src/translations.zig`. localizig does not fill in
+placeholders, so write a translator that looks up the message and replaces `{d}` with the payload:
+
+```zig
+const translations = @import("translations.zig");
+
+const LocalizedIssues = struct {
+    l: *const translations.Translator,
+    language: translations.Language,
+
+    pub fn writeIssue(self: LocalizedIssues, issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const key: translations.Key, const n: ?usize = switch (issue.code) {
+            .required => .{ .@"issue.required", null },
+            .null_value => .{ .@"issue.null_value", null },
+            .min_length => |n| .{ .@"issue.min_length", n },
+            .max_length => |n| .{ .@"issue.max_length", n },
+            else => return sv.English.writeIssue(.{}, issue, w),
+        };
+        const message = self.l.t(key, .{ .language = self.language });
+
+        const field = if (issue.path.len == 0) self.l.t(.@"issue.root", .{ .language = self.language }) else issue.path;
+        try w.print("{s} ", .{field});
+        if (n) |value| if (std.mem.indexOf(u8, message, "{d}")) |i| {
+            return w.print("{s}{d}{s}", .{ message[0..i], value, message[i + 3 ..] });
+        };
+        try w.writeAll(message);
+    }
+};
+
+var l = translations.Translator.initStatic(allocator, .en, &translations.table);
+defer l.deinit();
+
+for (result.issues()) |issue| {
+    std.debug.print("{f}\n", .{issue.formatWith(LocalizedIssues{ .l = &l, .language = .@"pt-BR" })});
+}
+```
+
+A key left as `null` in a language prints the key name, such as `issue.min_length`. Run
+`zig build maketranslations -- --check` in CI to catch missing translations.
+
 ## API
 
 - `Schema.parseJson(allocator, json)` parses and validates a JSON string.
@@ -275,7 +376,7 @@ Both functions return `Result(S.Type)`:
 
 - `value: ?S.Type` is set only when validation succeeds
 - `isValid()`
-- `issues()` returns a `[]const Issue`, where each issue has a `path` and a `code`. `code` is a
+- `issues()` returns a `[]const Issue`, where each issue has a `path`, its `segments` and a `code`. `code` is a
   `Code` union, such as `.required` or `.{ .min_length = 3 }`. Format an issue with `{f}` for the
   default English message, such as `age must be at least 18`
 - `deinit()` frees everything, including `value`

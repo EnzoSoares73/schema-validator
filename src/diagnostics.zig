@@ -4,11 +4,10 @@ pub const Error = std.mem.Allocator.Error;
 
 pub const Path = struct {
     parent: ?*const Path = null,
-    segment: Segment = .root,
+    segment: ?Segment = null,
     depth: usize = 0,
 
     pub const Segment = union(enum) {
-        root,
         field: []const u8,
         index: usize,
     };
@@ -32,10 +31,10 @@ pub const Path = struct {
     pub fn format(self: *const Path, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const parent = self.parent orelse return;
         try parent.format(w);
-        switch (self.segment) {
-            .root => {},
+        const segment = self.segment orelse return;
+        switch (segment) {
             .field => |name| {
-                if (parent.segment != .root) try w.writeByte('.');
+                if (parent.segment != null) try w.writeByte('.');
                 try w.writeAll(name);
             },
             .index => |i| try w.print("[{d}]", .{i}),
@@ -144,12 +143,41 @@ pub const Code = union(enum) {
 
 pub const Issue = struct {
     path: []const u8,
+    segments: []const Path.Segment = &.{},
     code: Code,
 
     pub fn format(self: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{s} {f}", .{ if (self.path.len == 0) "value" else self.path, self.code });
+        try English.writeIssue(.{}, self, w);
+    }
+
+    pub fn formatWith(self: Issue, translator: anytype) Translated(@TypeOf(translator)) {
+        return .{ .issue = self, .translator = translator };
     }
 };
+
+pub const English = struct {
+    pub fn writeIssue(_: English, issue: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s} {f}", .{ if (issue.path.len == 0) "value" else issue.path, issue.code });
+    }
+};
+
+pub fn Translated(comptime T: type) type {
+    const Base = switch (@typeInfo(T)) {
+        .pointer => |p| p.child,
+        else => T,
+    };
+    if (!@hasDecl(Base, "writeIssue")) {
+        @compileError(@typeName(T) ++ " must declare fn writeIssue(self, issue: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void");
+    }
+    return struct {
+        issue: Issue,
+        translator: T,
+
+        pub fn format(self: @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try self.translator.writeIssue(self.issue, w);
+        }
+    };
+}
 
 pub const Diagnostics = struct {
     allocator: std.mem.Allocator,
@@ -160,7 +188,10 @@ pub const Diagnostics = struct {
     }
 
     pub fn deinit(self: *Diagnostics) void {
-        for (self.list.items) |issue| self.allocator.free(issue.path);
+        for (self.list.items) |issue| {
+            self.allocator.free(issue.path);
+            self.allocator.free(issue.segments);
+        }
         self.list.deinit(self.allocator);
     }
 
@@ -175,7 +206,40 @@ pub const Diagnostics = struct {
     pub fn add(self: *Diagnostics, path: *const Path, code: Code) Error!void {
         try self.list.ensureUnusedCapacity(self.allocator, 1);
         const path_string = try std.fmt.allocPrint(self.allocator, "{f}", .{path});
-        self.list.appendAssumeCapacity(.{ .path = path_string, .code = code });
+        errdefer self.allocator.free(path_string);
+        const segments = try self.allocator.alloc(Path.Segment, segmentCount(path));
+        var pos: usize = 0;
+        var i: usize = 0;
+        fillSegments(path, path_string, segments, &pos, &i);
+        std.debug.assert(pos == path_string.len and i == segments.len);
+        self.list.appendAssumeCapacity(.{ .path = path_string, .segments = segments, .code = code });
+    }
+
+    fn segmentCount(path: *const Path) usize {
+        var count: usize = 0;
+        var node = path;
+        while (node.parent) |parent| : (node = parent) {
+            if (node.segment != null) count += 1;
+        }
+        return count;
+    }
+
+    fn fillSegments(path: *const Path, text: []const u8, segments: []Path.Segment, pos: *usize, i: *usize) void {
+        const parent = path.parent orelse return;
+        fillSegments(parent, text, segments, pos, i);
+        const segment = path.segment orelse return;
+        switch (segment) {
+            .field => |name| {
+                if (parent.segment != null) pos.* += 1;
+                segments[i.*] = .{ .field = text[pos.*..][0..name.len] };
+                pos.* += name.len;
+            },
+            .index => |n| {
+                segments[i.*] = .{ .index = n };
+                pos.* += std.fmt.count("[{d}]", .{n});
+            },
+        }
+        i.* += 1;
     }
 };
 
@@ -339,4 +403,105 @@ test "issue format puts the path before the message" {
 
 test "issue format calls the root value" {
     try expectIssue("value must be valid JSON", .{ .path = "", .code = .invalid_json });
+}
+
+const Portuguese = struct {
+    root_name: []const u8 = "o valor",
+
+    pub fn writeIssue(self: Portuguese, issue: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const field = if (issue.path.len == 0) self.root_name else issue.path;
+        switch (issue.code) {
+            .required => try w.print("{s} é obrigatório", .{field}),
+            .min_length => |n| try w.print("{s} deve ter pelo menos {d} caractere{s}", .{ field, n, if (n == 1) "" else "s" }),
+            else => try English.writeIssue(.{}, issue, w),
+        }
+    }
+};
+
+fn expectTranslated(expected: []const u8, issue: Issue, translator: anytype) !void {
+    const actual = try std.fmt.allocPrint(testing.allocator, "{f}", .{issue.formatWith(translator)});
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "formatWith uses the translator" {
+    try expectTranslated("nome é obrigatório", .{ .path = "nome", .code = .required }, Portuguese{});
+    try expectTranslated("o valor é obrigatório", .{ .path = "", .code = .required }, Portuguese{});
+    try expectTranslated("tags deve ter pelo menos 1 caractere", .{ .path = "tags", .code = .{ .min_length = 1 } }, Portuguese{});
+    try expectTranslated("age must be a number", .{ .path = "age", .code = .not_number }, Portuguese{});
+}
+
+test "formatWith accepts a pointer to a translator" {
+    const pt: Portuguese = .{ .root_name = "a entrada" };
+    try expectTranslated("a entrada é obrigatório", .{ .path = "", .code = .required }, &pt);
+}
+
+test "formatWith with English matches the default format" {
+    try expectTranslated("name is required", .{ .path = "name", .code = .required }, English{});
+}
+
+test "issues expose their path segments" {
+    var diag: Diagnostics = .init(testing.allocator);
+    defer diag.deinit();
+    const addresses = Path.root.field("addresses");
+    const second = addresses.index(12);
+    const street = second.field("street");
+    const top = Path.root.index(0);
+    const nested = top.index(3);
+    try diag.add(&street, .required);
+    try diag.add(&nested, .not_number);
+    try diag.add(&Path.root, .invalid_json);
+
+    const a = diag.issues()[0].segments;
+    try testing.expectEqual(@as(usize, 3), a.len);
+    try testing.expectEqualStrings("addresses", a[0].field);
+    try testing.expectEqual(@as(usize, 12), a[1].index);
+    try testing.expectEqualStrings("street", a[2].field);
+
+    const b = diag.issues()[1].segments;
+    try testing.expectEqual(@as(usize, 2), b.len);
+    try testing.expectEqual(@as(usize, 0), b[0].index);
+    try testing.expectEqual(@as(usize, 3), b[1].index);
+
+    try testing.expectEqual(@as(usize, 0), diag.issues()[2].segments.len);
+}
+
+test "segments stay valid after deeper and outlive the path" {
+    var diag: Diagnostics = .init(testing.allocator);
+    defer diag.deinit();
+    {
+        var name_buf = "user".*;
+        const user = Path.root.field(&name_buf);
+        const deeper = user.deeper();
+        const tags = deeper.field("tags");
+        try diag.add(&tags, .not_array);
+        name_buf = "xxxx".*;
+    }
+    const segments = diag.issues()[0].segments;
+    try testing.expectEqual(@as(usize, 2), segments.len);
+    try testing.expectEqualStrings("user", segments[0].field);
+    try testing.expectEqualStrings("tags", segments[1].field);
+}
+
+const Labels = struct {
+    pub fn writeIssue(_: Labels, issue: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (issue.segments, 0..) |segment, i| {
+            if (i > 0) try w.writeAll(" › ");
+            switch (segment) {
+                .field => |name| try w.writeAll(if (std.mem.eql(u8, name, "street")) "Rua" else if (std.mem.eql(u8, name, "addresses")) "Endereços" else name),
+                .index => |n| try w.print("#{d}", .{n + 1}),
+            }
+        }
+        try w.writeAll(": obrigatório");
+    }
+};
+
+test "a translator can relabel path segments" {
+    var diag: Diagnostics = .init(testing.allocator);
+    defer diag.deinit();
+    const addresses = Path.root.field("addresses");
+    const second = addresses.index(1);
+    const street = second.field("street");
+    try diag.add(&street, .required);
+    try expectTranslated("Endereços › #2 › Rua: obrigatório", diag.issues()[0], Labels{});
 }
