@@ -15,8 +15,6 @@ pub const BooleanConfig = struct {
 };
 
 pub fn Boolean(comptime config: BooleanConfig) type {
-    const equals_message = if (config.equals) |e| (if (e) "must be true" else "must be false") else "";
-
     return struct {
         const Self = @This();
         pub const Type = bool;
@@ -39,6 +37,14 @@ pub fn Boolean(comptime config: BooleanConfig) type {
             return validator.parseJsonLeaky(Self, arena, input);
         }
 
+        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+            return validator.stringify(Self, value, options, writer);
+        }
+
+        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
+            return validator.stringifyAlloc(Self, allocator, value, options);
+        }
+
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             _ = arena;
             const value: Type = input;
@@ -51,7 +57,7 @@ pub fn Boolean(comptime config: BooleanConfig) type {
             const value = switch (node) {
                 .bool => |b| b,
                 else => {
-                    try diag.add(path, diagnostics.boolean_message);
+                    try diag.add(path, .not_boolean);
                     return null;
                 },
             };
@@ -63,7 +69,7 @@ pub fn Boolean(comptime config: BooleanConfig) type {
         pub fn fromText(arena: std.mem.Allocator, text: []const u8, path: *const Path, diag: *Diagnostics) Error!?Type {
             _ = arena;
             const value = if (std.mem.eql(u8, text, "true")) true else if (std.mem.eql(u8, text, "false")) false else {
-                try diag.add(path, diagnostics.boolean_message);
+                try diag.add(path, .not_boolean);
                 return null;
             };
             try check(value, path, diag);
@@ -71,31 +77,31 @@ pub fn Boolean(comptime config: BooleanConfig) type {
         }
 
         fn check(value: bool, path: *const Path, diag: *Diagnostics) Error!void {
-            if (config.equals) |e| if (value != e) try diag.add(path, equals_message);
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, message);
+            if (config.equals) |e| if (value != e) try diag.add(path, .{ .equals = e });
+            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, .{ .custom = message });
         }
     };
 }
 
 const testing = std.testing;
 
-fn expectMessages(comptime V: type, value: ?bool, expected: []const []const u8) !void {
+fn expectMessages(comptime V: type, value: ?bool, expected: []const diagnostics.Code) !void {
     var result = try V.validate(testing.allocator, value);
     defer result.deinit();
     try testing.expectEqual(expected.len, result.issues().len);
     for (expected, result.issues()) |message, issue| {
         try testing.expectEqualStrings("", issue.path);
-        try testing.expectEqualStrings(message, issue.message);
+        try testing.expectEqualDeep(message, issue.code);
     }
     if (expected.len == 0) try testing.expectEqual(value, result.value);
 }
 
-fn expectJson(comptime V: type, json: []const u8, expected: ?bool, messages: []const []const u8) !void {
+fn expectJson(comptime V: type, json: []const u8, expected: ?bool, messages: []const diagnostics.Code) !void {
     var result = try V.parseJson(testing.allocator, json);
     defer result.deinit();
     try testing.expectEqual(expected, result.value);
     try testing.expectEqual(messages.len, result.issues().len);
-    for (messages, result.issues()) |message, issue| try testing.expectEqualStrings(message, issue.message);
+    for (messages, result.issues()) |message, issue| try testing.expectEqualDeep(message, issue.code);
 }
 
 fn alwaysFails(_: bool) ?[]const u8 {
@@ -113,17 +119,17 @@ test "no config accepts both values" {
 
 test "equals" {
     try expectMessages(Boolean(.{ .equals = true }), true, &.{});
-    try expectMessages(Boolean(.{ .equals = true }), false, &.{"must be true"});
+    try expectMessages(Boolean(.{ .equals = true }), false, &.{.{ .equals = true }});
     try expectMessages(Boolean(.{ .equals = false }), false, &.{});
-    try expectMessages(Boolean(.{ .equals = false }), true, &.{"must be false"});
+    try expectMessages(Boolean(.{ .equals = false }), true, &.{.{ .equals = false }});
 }
 
 test "custom test runs regardless of other failures" {
-    try expectMessages(Boolean(.{ .equals = true, .@"test" = alwaysFails }), false, &.{ "must be true", "custom failure" });
+    try expectMessages(Boolean(.{ .equals = true, .@"test" = alwaysFails }), false, &.{ .{ .equals = true }, .{ .custom = "custom failure" } });
 }
 
 test "not nullable by default: null is reported" {
-    try expectMessages(Boolean(.{}), null, &.{diagnostics.null_message});
+    try expectMessages(Boolean(.{}), null, &.{.null_value});
 }
 
 test "optional or nullable: null is accepted and skips other checks" {
@@ -144,18 +150,18 @@ test "fromValue uses the given path" {
 test "parseJson takes booleans" {
     try expectJson(Boolean(.{}), "true", true, &.{});
     try expectJson(Boolean(.{}), "false", false, &.{});
-    try expectJson(Boolean(.{ .equals = true }), "false", null, &.{"must be true"});
+    try expectJson(Boolean(.{ .equals = true }), "false", null, &.{.{ .equals = true }});
 }
 
 test "parseJson reports non-booleans" {
-    try expectJson(Boolean(.{}), "1", null, &.{diagnostics.boolean_message});
-    try expectJson(Boolean(.{}), "0", null, &.{diagnostics.boolean_message});
-    try expectJson(Boolean(.{}), "\"true\"", null, &.{diagnostics.boolean_message});
-    try expectJson(Boolean(.{}), "[]", null, &.{diagnostics.boolean_message});
+    try expectJson(Boolean(.{}), "1", null, &.{.not_boolean});
+    try expectJson(Boolean(.{}), "0", null, &.{.not_boolean});
+    try expectJson(Boolean(.{}), "\"true\"", null, &.{.not_boolean});
+    try expectJson(Boolean(.{}), "[]", null, &.{.not_boolean});
 }
 
 test "parseJson null depends on nullable" {
-    try expectJson(Boolean(.{}), "null", null, &.{diagnostics.null_message});
+    try expectJson(Boolean(.{}), "null", null, &.{.null_value});
     try expectJson(Boolean(.{ .nullable = true }), "null", null, &.{});
 }
 
@@ -168,19 +174,19 @@ test "out of memory does not leak" {
     }.run, .{});
 }
 
-fn expectText(comptime V: type, text: []const u8, expected: ?bool, messages: []const []const u8) !void {
+fn expectText(comptime V: type, text: []const u8, expected: ?bool, messages: []const diagnostics.Code) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var diag: Diagnostics = .init(arena.allocator());
     try testing.expectEqual(expected, try V.fromText(arena.allocator(), text, &Path.root, &diag));
     try testing.expectEqual(messages.len, diag.issues().len);
-    for (messages, diag.issues()) |message, issue| try testing.expectEqualStrings(message, issue.message);
+    for (messages, diag.issues()) |message, issue| try testing.expectEqualDeep(message, issue.code);
 }
 
 test "fromText takes true and false only" {
     try expectText(Boolean(.{}), "true", true, &.{});
     try expectText(Boolean(.{}), "false", false, &.{});
-    try expectText(Boolean(.{ .equals = true }), "false", false, &.{"must be true"});
+    try expectText(Boolean(.{ .equals = true }), "false", false, &.{.{ .equals = true }});
     for ([_][]const u8{ "", "1", "0", "TRUE", "yes", " true" }) |text|
-        try expectText(Boolean(.{}), text, null, &.{diagnostics.boolean_message});
+        try expectText(Boolean(.{}), text, null, &.{.not_boolean});
 }

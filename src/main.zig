@@ -159,7 +159,7 @@ pub fn main() !void {
             \\{"name": "root", "children": [{"name": "", "children": [{"name": "x", "children": "none"}]}]}
         );
         defer result.deinit();
-        for (result.issues()) |issue| std.debug.print("  {s}: {s}\n", .{ issue.path, issue.message });
+        for (result.issues()) |issue| std.debug.print("  {f}\n", .{issue});
     }
 }
 
@@ -172,10 +172,7 @@ fn printCategory(category_value: Category.Type, depth: usize) void {
 fn report(allocator: std.mem.Allocator, result: *const sv.Result(User.Type)) !void {
     const user = result.value orelse {
         std.debug.print("{d} issue(s):\n", .{result.issues().len});
-        for (result.issues()) |issue| {
-            const path = if (issue.path.len == 0) "(root)" else issue.path;
-            std.debug.print("  {s}: {s}\n", .{ path, issue.message });
-        }
+        for (result.issues()) |issue| std.debug.print("  {f}\n", .{issue});
         return;
     };
 

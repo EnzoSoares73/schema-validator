@@ -2,19 +2,6 @@ const std = @import("std");
 
 pub const Error = std.mem.Allocator.Error;
 
-pub const required_message = "is required";
-pub const null_message = "must not be null";
-pub const invalid_json_message = "must be valid JSON";
-pub const duplicate_key_message = "must not have duplicate keys";
-pub const object_message = "must be an object";
-pub const string_message = "must be a string";
-pub const number_message = "must be a number";
-pub const boolean_message = "must be a boolean";
-pub const integer_message = "must be an integer";
-pub const array_message = "must be an array";
-pub const depth_message = "is nested too deeply";
-pub const repeated_message = "must not be repeated";
-
 pub const Path = struct {
     parent: ?*const Path = null,
     segment: Segment = .root,
@@ -56,9 +43,112 @@ pub const Path = struct {
     }
 };
 
+pub const Bound = union(enum) {
+    int: i128,
+    float: f128,
+
+    pub fn format(self: Bound, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .int => |i| try w.print("{d}", .{i}),
+            .float => |x| {
+                const a = @abs(x);
+                if (a == 0 or (a >= 1e-4 and a < 1e9)) return w.print("{d}", .{x});
+                inline for (.{ f16, f32, f64, f80 }) |F| {
+                    if (a <= std.math.floatMax(F)) {
+                        const narrow: F = @floatCast(x);
+                        if (@as(f128, narrow) == x) return w.print("{e}", .{narrow});
+                    }
+                }
+                try w.print("{e}", .{x});
+            },
+        }
+    }
+};
+
+pub const Range = struct {
+    min: Bound,
+    max: Bound,
+};
+
+pub const Pattern = struct {
+    pattern: []const u8,
+    message: ?[]const u8 = null,
+};
+
+pub const Code = union(enum) {
+    required,
+    null_value,
+    invalid_json,
+    duplicate_key,
+    not_object,
+    not_string,
+    not_number,
+    not_integer,
+    not_boolean,
+    not_array,
+    invalid_utf8,
+    too_deep,
+    repeated,
+    out_of_range: Range,
+    min: Bound,
+    max: Bound,
+    min_length: usize,
+    max_length: usize,
+    min_items: usize,
+    max_items: usize,
+    equals: bool,
+    pattern: Pattern,
+    one_of: []const []const u8,
+    not_one_of: []const []const u8,
+    custom: []const u8,
+
+    pub fn format(self: Code, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .required => try w.writeAll("is required"),
+            .null_value => try w.writeAll("must not be null"),
+            .invalid_json => try w.writeAll("must be valid JSON"),
+            .duplicate_key => try w.writeAll("must not have duplicate keys"),
+            .not_object => try w.writeAll("must be an object"),
+            .not_string => try w.writeAll("must be a string"),
+            .not_number => try w.writeAll("must be a number"),
+            .not_integer => try w.writeAll("must be an integer"),
+            .not_boolean => try w.writeAll("must be a boolean"),
+            .not_array => try w.writeAll("must be an array"),
+            .invalid_utf8 => try w.writeAll("must be valid UTF-8"),
+            .too_deep => try w.writeAll("is nested too deeply"),
+            .repeated => try w.writeAll("must not be repeated"),
+            .out_of_range => |r| try w.print("must be between {f} and {f}", .{ r.min, r.max }),
+            .min => |b| try w.print("must be at least {f}", .{b}),
+            .max => |b| try w.print("must be at most {f}", .{b}),
+            .min_length => |n| try w.print("must be at least {d} character{s}", .{ n, plural(n) }),
+            .max_length => |n| try w.print("must be at most {d} character{s}", .{ n, plural(n) }),
+            .min_items => |n| try w.print("must have at least {d} item{s}", .{ n, plural(n) }),
+            .max_items => |n| try w.print("must have at most {d} item{s}", .{ n, plural(n) }),
+            .equals => |e| try w.writeAll(if (e) "must be true" else "must be false"),
+            .pattern => |p| if (p.message) |m| try w.writeAll(m) else try w.print("must match the pattern {s}", .{p.pattern}),
+            .one_of => |options| try writeList(w, "must be one of", options),
+            .not_one_of => |options| try writeList(w, "must not be one of", options),
+            .custom => |m| try w.writeAll(m),
+        }
+    }
+
+    fn writeList(w: *std.Io.Writer, prefix: []const u8, options: []const []const u8) std.Io.Writer.Error!void {
+        try w.writeAll(prefix);
+        for (options, 0..) |option, i| try w.print("{s}\"{s}\"", .{ if (i == 0) " " else ", ", option });
+    }
+
+    fn plural(n: usize) []const u8 {
+        return if (n == 1) "" else "s";
+    }
+};
+
 pub const Issue = struct {
     path: []const u8,
-    message: []const u8,
+    code: Code,
+
+    pub fn format(self: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s} {f}", .{ if (self.path.len == 0) "value" else self.path, self.code });
+    }
 };
 
 pub const Diagnostics = struct {
@@ -82,10 +172,10 @@ pub const Diagnostics = struct {
         return self.list.items;
     }
 
-    pub fn add(self: *Diagnostics, path: *const Path, message: []const u8) Error!void {
+    pub fn add(self: *Diagnostics, path: *const Path, code: Code) Error!void {
         try self.list.ensureUnusedCapacity(self.allocator, 1);
         const path_string = try std.fmt.allocPrint(self.allocator, "{f}", .{path});
-        self.list.appendAssumeCapacity(.{ .path = path_string, .message = message });
+        self.list.appendAssumeCapacity(.{ .path = path_string, .code = code });
     }
 };
 
@@ -104,21 +194,21 @@ test "add keeps issues in order" {
     const a = Path.root.field("a");
     const b = Path.root.field("b");
     const c = b.field("c");
-    try diag.add(&a, "first");
-    try diag.add(&c, "second");
+    try diag.add(&a, .required);
+    try diag.add(&c, .{ .min_length = 2 });
     try testing.expect(!diag.isValid());
     try testing.expectEqual(@as(usize, 2), diag.issues().len);
     try testing.expectEqualStrings("a", diag.issues()[0].path);
-    try testing.expectEqualStrings("first", diag.issues()[0].message);
+    try testing.expectEqualDeep(Code.required, diag.issues()[0].code);
     try testing.expectEqualStrings("b.c", diag.issues()[1].path);
-    try testing.expectEqualStrings("second", diag.issues()[1].message);
+    try testing.expectEqualDeep(Code{ .min_length = 2 }, diag.issues()[1].code);
 }
 
 test "add reports out of memory" {
     var diag: Diagnostics = .init(testing.failing_allocator);
     defer diag.deinit();
     const a = Path.root.field("a");
-    try testing.expectError(error.OutOfMemory, diag.add(&a, "x"));
+    try testing.expectError(error.OutOfMemory, diag.add(&a, .required));
     try testing.expect(diag.isValid());
 }
 
@@ -168,7 +258,7 @@ test "issues own their path strings" {
     {
         const tags = Path.root.field("tags");
         const item = tags.index(7);
-        try diag.add(&item, "bad");
+        try diag.add(&item, .not_number);
     }
     try testing.expectEqualStrings("tags[7]", diag.issues()[0].path);
 }
@@ -180,8 +270,73 @@ test "add out of memory at any point does not leak" {
             defer diag.deinit();
             const a = Path.root.field("a");
             const b = a.index(1);
-            try diag.add(&a, "x");
-            try diag.add(&b, "y");
+            try diag.add(&a, .required);
+            try diag.add(&b, .not_number);
         }
     }.run, .{});
+}
+
+fn expectMessage(expected: []const u8, code: Code) !void {
+    const actual = try std.fmt.allocPrint(testing.allocator, "{f}", .{code});
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "default messages" {
+    try expectMessage("is required", .required);
+    try expectMessage("must not be null", .null_value);
+    try expectMessage("must be valid JSON", .invalid_json);
+    try expectMessage("must not have duplicate keys", .duplicate_key);
+    try expectMessage("must be an object", .not_object);
+    try expectMessage("must be a string", .not_string);
+    try expectMessage("must be a number", .not_number);
+    try expectMessage("must be an integer", .not_integer);
+    try expectMessage("must be a boolean", .not_boolean);
+    try expectMessage("must be an array", .not_array);
+    try expectMessage("must be valid UTF-8", .invalid_utf8);
+    try expectMessage("is nested too deeply", .too_deep);
+    try expectMessage("must not be repeated", .repeated);
+    try expectMessage("must be between 0 and 255", .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } });
+    try expectMessage("must be at least -10", .{ .min = .{ .int = -10 } });
+    try expectMessage("must be at most 2.5", .{ .max = .{ .float = 2.5 } });
+    try expectMessage("must be at least 3 characters", .{ .min_length = 3 });
+    try expectMessage("must be at least 1 character", .{ .min_length = 1 });
+    try expectMessage("must be at most 0 characters", .{ .max_length = 0 });
+    try expectMessage("must have at least 1 item", .{ .min_items = 1 });
+    try expectMessage("must have at most 2 items", .{ .max_items = 2 });
+    try expectMessage("must be true", .{ .equals = true });
+    try expectMessage("must be false", .{ .equals = false });
+    try expectMessage("must match the pattern ^[a-z]+$", .{ .pattern = .{ .pattern = "^[a-z]+$" } });
+    try expectMessage("must be a zip", .{ .pattern = .{ .pattern = "^[0-9]{5}$", .message = "must be a zip" } });
+    try expectMessage("must be one of \"a\", \"b\"", .{ .one_of = &.{ "a", "b" } });
+    try expectMessage("must not be one of \"root\"", .{ .not_one_of = &.{"root"} });
+    try expectMessage("must be even", .{ .custom = "must be even" });
+}
+
+test "float bounds print with the shortest digits" {
+    try expectMessage("must be at least 0", .{ .min = .{ .float = 0 } });
+    try expectMessage("must be at least 0.5", .{ .min = .{ .float = 0.5 } });
+    try expectMessage("must be at least 0.1", .{ .min = .{ .float = 0.1 } });
+    try expectMessage("must be at least 65504", .{ .min = .{ .float = 65504 } });
+    try expectMessage("must be at least 1e40", .{ .min = .{ .float = 1e40 } });
+    try expectMessage("must be at least 1e-5", .{ .min = .{ .float = 1e-5 } });
+    try expectMessage("must be at least 3.4028235e38", .{ .min = .{ .float = std.math.floatMax(f32) } });
+    try expectMessage("must be at least -1.7976931348623157e308", .{ .min = .{ .float = -std.math.floatMax(f64) } });
+}
+
+fn expectIssue(expected: []const u8, issue: Issue) !void {
+    const actual = try std.fmt.allocPrint(testing.allocator, "{f}", .{issue});
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "issue format puts the path before the message" {
+    try expectIssue("name is required", .{ .path = "name", .code = .required });
+    try expectIssue("addresses[1].street must be at least 1 character", .{ .path = "addresses[1].street", .code = .{ .min_length = 1 } });
+    try expectIssue("[0] must be a number", .{ .path = "[0]", .code = .not_number });
+    try expectIssue("tags must not contain spaces", .{ .path = "tags", .code = .{ .custom = "must not contain spaces" } });
+}
+
+test "issue format calls the root value" {
+    try expectIssue("value must be valid JSON", .{ .path = "", .code = .invalid_json });
 }

@@ -29,6 +29,10 @@ pub fn Ref(comptime get: fn () type, comptime config: RefConfig) type {
             }
         };
 
+        pub fn writeJson(value: Type, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+            return validator.writeJson(Target(), value.value.*, jw);
+        }
+
         fn Target() type {
             const V = get();
             if (!validator.isValidator(V))
@@ -52,9 +56,17 @@ pub fn Ref(comptime get: fn () type, comptime config: RefConfig) type {
             return validator.parseJsonLeaky(Self, arena, input);
         }
 
+        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+            return validator.stringify(Self, value, options, writer);
+        }
+
+        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
+            return validator.stringifyAlloc(Self, allocator, value, options);
+        }
+
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             if (path.depth >= config.max_depth) {
-                try diag.add(path, diagnostics.depth_message);
+                try diag.add(path, .too_deep);
                 return null;
             }
             const inner = if (@TypeOf(input) == Type) input.value.* else input;
@@ -65,7 +77,7 @@ pub fn Ref(comptime get: fn () type, comptime config: RefConfig) type {
 
         pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?Type {
             if (path.depth >= config.max_depth) {
-                try diag.add(path, diagnostics.depth_message);
+                try diag.add(path, .too_deep);
                 return null;
             }
             const deeper = path.deeper();
@@ -122,7 +134,7 @@ fn expectIssues(result: anytype, expected: []const diagnostics.Issue) !void {
     try testing.expectEqual(expected.len, result.issues().len);
     for (expected, result.issues()) |e, actual| {
         try testing.expectEqualStrings(e.path, actual.path);
-        try testing.expectEqualStrings(e.message, actual.message);
+        try testing.expectEqualDeep(e.code, actual.code);
     }
 }
 
@@ -157,10 +169,10 @@ test "parseJson reports issues at every level" {
     defer result.deinit();
     try testing.expect(result.value == null);
     try expectIssues(&result, &.{
-        .{ .path = "children[0].name", .message = "must be at least 1 character" },
-        .{ .path = "children[0].children[0].name", .message = "must be at least 1 character" },
-        .{ .path = "children[0].children[0].children", .message = diagnostics.array_message },
-        .{ .path = "children[1]", .message = diagnostics.object_message },
+        .{ .path = "children[0].name", .code = .{ .min_length = 1 } },
+        .{ .path = "children[0].children[0].name", .code = .{ .min_length = 1 } },
+        .{ .path = "children[0].children[0].children", .code = .not_array },
+        .{ .path = "children[1]", .code = .not_object },
     });
 }
 
@@ -172,7 +184,7 @@ test "validate takes plain nested literals" {
         },
     });
     defer result.deinit();
-    try expectIssues(&result, &.{.{ .path = "children[0].children[0].name", .message = "must be at least 1 character" }});
+    try expectIssues(&result, &.{.{ .path = "children[0].children[0].name", .code = .{ .min_length = 1 } }});
 }
 
 test "a parsed value passes validate again" {
@@ -198,19 +210,19 @@ test "direct recursion through an optional, nullable Ref" {
 
     var zig = try LinkedNode.validate(testing.allocator, .{ .value = 1, .next = .{ .value = 300 } });
     defer zig.deinit();
-    try expectIssues(&zig, &.{.{ .path = "next.value", .message = "must be between 0 and 255" }});
+    try expectIssues(&zig, &.{.{ .path = "next.value", .code = .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } } }});
 }
 
 test "Ref honours required and nullable" {
     const Strict = Schema(.{ .next = Ref(linkedNode, .{}) }, .{});
     var missing = try Strict.parseJson(testing.allocator, "{}");
     defer missing.deinit();
-    try expectIssues(&missing, &.{.{ .path = "next", .message = diagnostics.required_message }});
+    try expectIssues(&missing, &.{.{ .path = "next", .code = .required }});
     var nulled = try Strict.parseJson(testing.allocator,
         \\{"next": null}
     );
     defer nulled.deinit();
-    try expectIssues(&nulled, &.{.{ .path = "next", .message = diagnostics.null_message }});
+    try expectIssues(&nulled, &.{.{ .path = "next", .code = .null_value }});
 }
 
 test "mutual recursion" {
@@ -221,7 +233,7 @@ test "mutual recursion" {
         \\]}
     );
     defer result.deinit();
-    try expectIssues(&result, &.{.{ .path = "staff[0].leads.staff[0].name", .message = "must be at least 1 character" }});
+    try expectIssues(&result, &.{.{ .path = "staff[0].leads.staff[0].name", .code = .{ .min_length = 1 } }});
 
     var ok = try Department.parseJson(testing.allocator,
         \\{"title": "Eng", "staff": [{"name": "Ana", "leads": {"title": "Platform", "staff": []}}]}
@@ -241,7 +253,7 @@ test "max_depth stops runaway nesting" {
         \\{"value": 1, "next": {"value": 2, "next": {"value": 3, "next": {"value": 4}}}}
     );
     defer too_deep.deinit();
-    try expectIssues(&too_deep, &.{.{ .path = "next.next.next", .message = diagnostics.depth_message }});
+    try expectIssues(&too_deep, &.{.{ .path = "next.next.next", .code = .too_deep }});
 }
 
 fn shallow() type {
@@ -263,7 +275,7 @@ test "default max_depth turns deep JSON into an issue, not a crash" {
     var result = try LinkedNode.parseJson(testing.allocator, json.items);
     defer result.deinit();
     try testing.expectEqual(@as(usize, 1), result.issues().len);
-    try testing.expectEqualStrings(diagnostics.depth_message, result.issues()[0].message);
+    try testing.expectEqualDeep(@as(diagnostics.Code, .too_deep), result.issues()[0].code);
     const allowed = (RefConfig{}).max_depth;
     try testing.expectEqual((allowed + 1) * "next.".len - 1, result.issues()[0].path.len);
 }
@@ -289,4 +301,14 @@ test "out of memory at any point does not leak" {
             result.deinit();
         }
     }.run, .{});
+}
+
+test "stringify writes recursive schemas through their refs" {
+    const leaf: Category.Type = .{ .name = "leaf", .children = &.{} };
+    const root: Category.Type = .{ .name = "root", .children = &.{.{ .value = &leaf }} };
+    const json = try Category.stringifyAlloc(testing.allocator, root, .{});
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(
+        \\{"name":"root","children":[{"name":"leaf","children":[]}]}
+    , json);
 }

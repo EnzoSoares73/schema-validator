@@ -35,7 +35,7 @@ pub fn SlotType(comptime V: type, comptime what: []const u8) type {
 
 pub fn undefinedSlot(comptime V: type, comptime what: []const u8, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
     if (comptime isRequired(V)) {
-        try diag.add(path, diagnostics.required_message);
+        try diag.add(path, .required);
         return null;
     }
     return @as(SlotType(V, what), null);
@@ -43,7 +43,7 @@ pub fn undefinedSlot(comptime V: type, comptime what: []const u8, path: *const P
 
 fn nullSlot(comptime V: type, comptime what: []const u8, comptime accept: bool, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
     if (!accept) {
-        try diag.add(path, diagnostics.null_message);
+        try diag.add(path, .null_value);
         return null;
     }
     return @as(SlotType(V, what), null);
@@ -100,7 +100,7 @@ pub fn fromFieldsSlot(comptime V: type, comptime what: []const u8, arena: std.me
     var found: ?[]const u8 = null;
     for (fields) |f| if (std.mem.eql(u8, f.name, name)) {
         if (found != null) {
-            try diag.add(path, diagnostics.repeated_message);
+            try diag.add(path, .repeated);
             return null;
         }
         found = f.value;
@@ -124,8 +124,8 @@ pub fn parseJsonLeaky(comptime V: type, arena: std.mem.Allocator, input: []const
     const node = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{ .allocate = .alloc_always }) catch |err| {
         try diag.add(&Path.root, switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.DuplicateField => diagnostics.duplicate_key_message,
-            else => diagnostics.invalid_json_message,
+            error.DuplicateField => .duplicate_key,
+            else => .invalid_json,
         });
         return finish(V, diag, null);
     };
@@ -161,4 +161,32 @@ pub fn parseJson(comptime V: type, allocator: std.mem.Allocator, input: []const 
 
 pub fn parseFields(comptime V: type, allocator: std.mem.Allocator, fields: anytype) Error!Result(V.Type) {
     return owned(V, allocator, parseFieldsLeaky, fields);
+}
+
+const Stringify = std.json.Stringify;
+
+/// The validator decides the JSON type: `[]const u8` is a string for `String`, an array for `Array(Number(u8, ...))`.
+pub fn writeJson(comptime V: type, value: V.Type, jw: *Stringify) Stringify.Error!void {
+    if (comptime @hasDecl(V, "writeJson")) return V.writeJson(value, jw);
+    return jw.write(value);
+}
+
+pub fn writeJsonSlot(comptime V: type, comptime what: []const u8, value: SlotType(V, what), jw: *Stringify) Stringify.Error!void {
+    if (comptime @typeInfo(SlotType(V, what)) == .optional and SlotType(V, what) != V.Type) {
+        const present = value orelse return jw.write(null);
+        return writeJson(V, present, jw);
+    }
+    return writeJson(V, value, jw);
+}
+
+pub fn stringify(comptime V: type, value: V.Type, options: Stringify.Options, writer: *std.Io.Writer) Stringify.Error!void {
+    var jw: Stringify = .{ .writer = writer, .options = options };
+    try writeJson(V, value, &jw);
+}
+
+pub fn stringifyAlloc(comptime V: type, allocator: std.mem.Allocator, value: V.Type, options: Stringify.Options) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    stringify(V, value, options, &out.writer) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }

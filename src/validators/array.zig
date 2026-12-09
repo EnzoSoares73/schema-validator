@@ -25,14 +25,19 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
         @compileError(fmt("min ({d}) is greater than max ({d})", .{ config.min.?, config.max.? }));
 
     const Item = validator.SlotType(V, "array item");
-    const min_message = if (config.min) |m| fmt("must have at least {d} item{s}", .{ m, if (m == 1) "" else "s" }) else "";
-    const max_message = if (config.max) |m| fmt("must have at most {d} item{s}", .{ m, if (m == 1) "" else "s" }) else "";
 
     return struct {
         const Self = @This();
         pub const Type = []const Item;
         pub const required = config.required;
         pub const nullable = config.nullable;
+        pub const ItemValidator = V;
+
+        pub fn writeJson(value: Type, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+            try jw.beginArray();
+            for (value) |v| try validator.writeJsonSlot(V, "array item", v, jw);
+            try jw.endArray();
+        }
 
         pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
             return validator.validate(Self, allocator, input);
@@ -48,6 +53,14 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
 
         pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
             return validator.parseJsonLeaky(Self, arena, input);
+        }
+
+        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
+            return validator.stringify(Self, value, options, writer);
+        }
+
+        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
+            return validator.stringifyAlloc(Self, allocator, value, options);
         }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
@@ -83,7 +96,7 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
             const nodes = switch (node) {
                 .array => |a| a.items,
                 else => {
-                    try diag.add(path, diagnostics.array_message);
+                    try diag.add(path, .not_array);
                     return null;
                 },
             };
@@ -113,12 +126,12 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
         }
 
         fn checkLength(len: usize, path: *const Path, diag: *Diagnostics) Error!void {
-            if (config.min) |m| if (len < m) try diag.add(path, min_message);
-            if (config.max) |m| if (len > m) try diag.add(path, max_message);
+            if (config.min) |m| if (len < m) try diag.add(path, .{ .min_items = m });
+            if (config.max) |m| if (len > m) try diag.add(path, .{ .max_items = m });
         }
 
         fn checkTest(value: []const Item, path: *const Path, diag: *Diagnostics) Error!void {
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, message);
+            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, .{ .custom = message });
         }
     };
 }
@@ -131,7 +144,7 @@ fn expectIssues(diag: anytype, expected: []const diagnostics.Issue) !void {
     try testing.expectEqual(expected.len, diag.issues().len);
     for (expected, diag.issues()) |e, actual| {
         try testing.expectEqualStrings(e.path, actual.path);
-        try testing.expectEqualStrings(e.message, actual.message);
+        try testing.expectEqualDeep(e.code, actual.code);
     }
 }
 
@@ -170,44 +183,44 @@ test "no config accepts any length" {
 
 test "min and max" {
     const A = Array(Number(u8, .{}), .{ .min = 1, .max = 2 });
-    try expectMessages(A, &.{}, &.{.{ .path = "", .message = "must have at least 1 item" }});
+    try expectMessages(A, &.{}, &.{.{ .path = "", .code = .{ .min_items = 1 } }});
     try expectMessages(A, &.{1}, &.{});
     try expectMessages(A, &.{ 1, 2 }, &.{});
-    try expectMessages(A, &.{ 1, 2, 3 }, &.{.{ .path = "", .message = "must have at most 2 items" }});
+    try expectMessages(A, &.{ 1, 2, 3 }, &.{.{ .path = "", .code = .{ .max_items = 2 } }});
 }
 
 test "items are validated with their index in the path" {
     const A = Array(Number(u8, .{ .min = 10 }), .{});
     try expectMessages(A, &.{ 10, 5, 20, 1 }, &.{
-        .{ .path = "[1]", .message = "must be at least 10" },
-        .{ .path = "[3]", .message = "must be at least 10" },
+        .{ .path = "[1]", .code = .{ .min = .{ .int = 10 } } },
+        .{ .path = "[3]", .code = .{ .min = .{ .int = 10 } } },
     });
 }
 
 test "length, then items, then the custom test" {
     const A = Array(Number(u8, .{ .max = 5 }), .{ .min = 4, .@"test" = sorted });
     try expectMessages(A, &.{ 3, 9, 1 }, &.{
-        .{ .path = "", .message = "must have at least 4 items" },
-        .{ .path = "[1]", .message = "must be at most 5" },
-        .{ .path = "", .message = "must be sorted" },
+        .{ .path = "", .code = .{ .min_items = 4 } },
+        .{ .path = "[1]", .code = .{ .max = .{ .int = 5 } } },
+        .{ .path = "", .code = .{ .custom = "must be sorted" } },
     });
 }
 
 test "not nullable by default; optional or nullable accepts a Zig null" {
-    try expectMessages(Array(Number(u8, .{}), .{}), null, &.{.{ .path = "", .message = diagnostics.null_message }});
+    try expectMessages(Array(Number(u8, .{}), .{}), null, &.{.{ .path = "", .code = .null_value }});
     try expectMessages(Array(Number(u8, .{}), .{ .nullable = true, .min = 1 }), null, &.{});
     try expectMessages(Array(Number(u8, .{}), .{ .required = false, .min = 1 }), null, &.{});
 }
 
 test "optional items may be null, required items may not" {
     try expectMessages(Array(Number(u8, .{ .required = false, .min = 5 }), .{}), &.{ null, 7, 1 }, &.{
-        .{ .path = "[2]", .message = "must be at least 5" },
+        .{ .path = "[2]", .code = .{ .min = .{ .int = 5 } } },
     });
 }
 
 test "nested arrays get nested indices" {
     const Grid = Array(Array(Number(u8, .{ .max = 1 }), .{}), .{});
-    try expectMessages(Grid, &.{ &.{ 0, 1 }, &.{ 1, 2 } }, &.{.{ .path = "[1][1]", .message = "must be at most 1" }});
+    try expectMessages(Grid, &.{ &.{ 0, 1 }, &.{ 1, 2 } }, &.{.{ .path = "[1][1]", .code = .{ .max = .{ .int = 1 } } }});
 }
 
 test "fromValue uses the given path" {
@@ -217,7 +230,7 @@ test "fromValue uses the given path" {
     const user = Path.root.field("user");
     const tags = user.field("tags");
     _ = try Array(String(.{ .min = 1 }), .{}).fromValue(arena.allocator(), &.{ "a", "" }, &tags, &diag);
-    try expectIssues(&diag, &.{.{ .path = "user.tags[1]", .message = "must be at least 1 character" }});
+    try expectIssues(&diag, &.{.{ .path = "user.tags[1]", .code = .{ .min_length = 1 } }});
 }
 
 test "fromJson converts every item" {
@@ -229,31 +242,31 @@ test "fromJson converts every item" {
 
 test "fromJson reports non-arrays" {
     const A = Array(Number(u8, .{}), .{});
-    try expectJson(A, "1", null, &.{.{ .path = "", .message = diagnostics.array_message }});
-    try expectJson(A, "\"[1]\"", null, &.{.{ .path = "", .message = diagnostics.array_message }});
-    try expectJson(A, "{}", null, &.{.{ .path = "", .message = diagnostics.array_message }});
+    try expectJson(A, "1", null, &.{.{ .path = "", .code = .not_array }});
+    try expectJson(A, "\"[1]\"", null, &.{.{ .path = "", .code = .not_array }});
+    try expectJson(A, "{}", null, &.{.{ .path = "", .code = .not_array }});
 }
 
 test "fromJson reports every bad item" {
     try expectJson(Array(Number(u8, .{ .min = 2 }), .{ .max = 3 }), "[1, \"x\", 300, null]", null, &.{
-        .{ .path = "", .message = "must have at most 3 items" },
-        .{ .path = "[0]", .message = "must be at least 2" },
-        .{ .path = "[1]", .message = diagnostics.number_message },
-        .{ .path = "[2]", .message = "must be between 0 and 255" },
-        .{ .path = "[3]", .message = diagnostics.null_message },
+        .{ .path = "", .code = .{ .max_items = 3 } },
+        .{ .path = "[0]", .code = .{ .min = .{ .int = 2 } } },
+        .{ .path = "[1]", .code = .not_number },
+        .{ .path = "[2]", .code = .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } } },
+        .{ .path = "[3]", .code = .null_value },
     });
 }
 
 test "fromJson allows null only for nullable items" {
     try expectJson(Array(Number(u8, .{ .nullable = true }), .{}), "[1, null, 3]", &.{ 1, null, 3 }, &.{});
-    try expectJson(Array(Number(u8, .{ .required = false }), .{}), "[1, null]", null, &.{.{ .path = "[1]", .message = diagnostics.null_message }});
+    try expectJson(Array(Number(u8, .{ .required = false }), .{}), "[1, null]", null, &.{.{ .path = "[1]", .code = .null_value }});
 }
 
 test "fromJson runs the custom test only when every item converted" {
     const A = Array(Number(u8, .{}), .{ .@"test" = sorted });
     try expectJson(A, "[1, 2]", &.{ 1, 2 }, &.{});
-    try expectJson(A, "[2, 1]", &.{ 2, 1 }, &.{.{ .path = "", .message = "must be sorted" }});
-    try expectJson(A, "[2, \"x\"]", null, &.{.{ .path = "[1]", .message = diagnostics.number_message }});
+    try expectJson(A, "[2, 1]", &.{ 2, 1 }, &.{.{ .path = "", .code = .{ .custom = "must be sorted" } }});
+    try expectJson(A, "[2, \"x\"]", null, &.{.{ .path = "[1]", .code = .not_number }});
 }
 
 test "validate returns a copy of the items" {

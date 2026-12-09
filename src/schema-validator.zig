@@ -23,6 +23,10 @@ pub const Result = @import("result.zig").Result;
 pub const LeakyResult = @import("result.zig").LeakyResult;
 pub const Diagnostics = diagnostics.Diagnostics;
 pub const Issue = diagnostics.Issue;
+pub const Code = diagnostics.Code;
+pub const Bound = diagnostics.Bound;
+pub const Range = diagnostics.Range;
+pub const Pattern = diagnostics.Pattern;
 pub const Path = diagnostics.Path;
 pub const Error = diagnostics.Error;
 
