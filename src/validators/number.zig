@@ -40,6 +40,13 @@ fn fmtNum(comptime F: ?type, comptime x: anytype) []const u8 {
     return std.fmt.comptimePrint("{d}", .{@as(f128, x)});
 }
 
+fn bound(comptime T: type, comptime x: anytype) diagnostics.Bound {
+    return switch (@typeInfo(T)) {
+        .int, .comptime_int => .{ .int = x },
+        else => .{ .float = x },
+    };
+}
+
 const ConvertError = error{ NotANumber, NotAnInteger, OutOfRange };
 
 fn intFromFloat(comptime T: type, x: f128) ConvertError!T {
@@ -138,9 +145,8 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
     };
     const B = if (@typeInfo(T) == .float) T else F;
 
-    const min_message = if (config.min) |m| fmt("must be at least {s}", .{fmtNum(F, m)}) else "";
-    const max_message = if (config.max) |m| fmt("must be at most {s}", .{fmtNum(F, m)}) else "";
-
+    if (@typeInfo(T) == .int and (@typeInfo(T).int.bits > 128 or (@typeInfo(T).int.bits == 128 and @typeInfo(T).int.signedness == .unsigned)))
+        @compileError("Number supports integers that fit in i128, got " ++ @typeName(T));
     if (typeBounds(T)) |b| {
         if (config.min) |min| if (min < b.lo)
             @compileError(fmt("min ({s}) is below {s}'s minimum ({s})", .{ fmtNum(F, min), @typeName(T), fmtNum(B, b.lo) }));
@@ -150,10 +156,11 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
     if (config.min != null and config.max != null and config.min.? > config.max.?)
         @compileError(fmt("min ({s}) is greater than max ({s})", .{ fmtNum(F, config.min.?), fmtNum(F, config.max.?) }));
 
-    const range_message = if (typeBounds(T)) |b|
-        fmt("must be between {s} and {s}", .{ fmtNum(B, b.lo), fmtNum(B, b.hi) })
-    else
-        "";
+    const range: diagnostics.Range = switch (@typeInfo(T)) {
+        .int => .{ .min = .{ .int = std.math.minInt(T) }, .max = .{ .int = std.math.maxInt(T) } },
+        .float => .{ .min = .{ .float = -std.math.floatMax(T) }, .max = .{ .float = std.math.floatMax(T) } },
+        else => undefined,
+    };
 
     const min: ?T = if (config.min) |m| m else null;
     const max: ?T = if (config.max) |m| m else null;
@@ -199,9 +206,9 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
         }
 
         fn check(value: T, path: *const Path, diag: *Diagnostics) Error!void {
-            if (min) |m| if (value < m) try diag.add(path, min_message);
-            if (max) |m| if (value > m) try diag.add(path, max_message);
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, message);
+            if (min) |m| if (value < m) try diag.add(path, .{ .min = bound(T, config.min.?) });
+            if (max) |m| if (value > m) try diag.add(path, .{ .max = bound(T, config.max.?) });
+            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, .{ .custom = message });
         }
 
         pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?T {
@@ -216,9 +223,9 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
         fn convertAndCheck(converted: ConvertError!T, path: *const Path, diag: *Diagnostics) Error!?T {
             const value = converted catch |err| {
                 try diag.add(path, switch (err) {
-                    error.NotANumber => diagnostics.number_message,
-                    error.NotAnInteger => diagnostics.integer_message,
-                    error.OutOfRange => range_message,
+                    error.NotANumber => .not_number,
+                    error.NotAnInteger => .not_integer,
+                    error.OutOfRange => .{ .out_of_range = range },
                 });
                 return null;
             };
@@ -230,14 +237,18 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
 
 const testing = std.testing;
 
-fn expectMessages(comptime V: type, value: ?V.Type, expected: []const []const u8) !void {
+fn expectMessages(comptime V: type, value: ?V.Type, expected: []const diagnostics.Code) !void {
     var diag = try V.validate(testing.allocator, value);
     defer diag.deinit();
     try testing.expectEqual(expected.len, diag.issues().len);
     for (expected, diag.issues()) |message, issue| {
         try testing.expectEqualStrings("", issue.path);
-        try testing.expectEqualStrings(message, issue.message);
+        try testing.expectEqualDeep(message, issue.code);
     }
+}
+
+fn floatRange(comptime T: type) diagnostics.Code {
+    return .{ .out_of_range = .{ .min = .{ .float = -std.math.floatMax(T) }, .max = .{ .float = std.math.floatMax(T) } } };
 }
 
 fn even(value: u8) ?[]const u8 {
@@ -252,19 +263,19 @@ test "no config accepts anything" {
 
 test "min and max on integers" {
     const N = Number(i16, .{ .min = -10, .max = 10 });
-    try expectMessages(N, -11, &.{"must be at least -10"});
+    try expectMessages(N, -11, &.{.{ .min = .{ .int = -10 } }});
     try expectMessages(N, -10, &.{});
     try expectMessages(N, 0, &.{});
     try expectMessages(N, 10, &.{});
-    try expectMessages(N, 11, &.{"must be at most 10"});
+    try expectMessages(N, 11, &.{.{ .max = .{ .int = 10 } }});
 }
 
 test "min and max on floats" {
     const N = Number(f64, .{ .min = 0.5, .max = 2.5 });
-    try expectMessages(N, 0.25, &.{"must be at least 0.5"});
+    try expectMessages(N, 0.25, &.{.{ .min = .{ .float = 0.5 } }});
     try expectMessages(N, 0.5, &.{});
     try expectMessages(N, 2.5, &.{});
-    try expectMessages(N, 3, &.{"must be at most 2.5"});
+    try expectMessages(N, 3, &.{.{ .max = .{ .float = 2.5 } }});
 }
 
 test "limits at the edges of the type's range" {
@@ -276,30 +287,30 @@ test "limits at the edges of the type's range" {
 test "min equal to max" {
     const N = Number(u8, .{ .min = 5, .max = 5 });
     try expectMessages(N, 5, &.{});
-    try expectMessages(N, 4, &.{"must be at least 5"});
+    try expectMessages(N, 4, &.{.{ .min = .{ .int = 5 } }});
 }
 
 test "custom test" {
     const N = Number(u8, .{ .@"test" = even });
     try expectMessages(N, 4, &.{});
-    try expectMessages(N, 5, &.{"must be even"});
+    try expectMessages(N, 5, &.{.{ .custom = "must be even" }});
 }
 
 test "custom test runs regardless of other failures" {
-    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 3, &.{ "must be at least 10", "must be even" });
-    try expectMessages(Number(u8, .{ .max = 5, .@"test" = even }), 7, &.{ "must be at most 5", "must be even" });
+    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 3, &.{ .{ .min = .{ .int = 10 } }, .{ .custom = "must be even" } });
+    try expectMessages(Number(u8, .{ .max = 5, .@"test" = even }), 7, &.{ .{ .max = .{ .int = 5 } }, .{ .custom = "must be even" } });
     try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), 12, &.{});
 }
 
 test "not nullable by default: null is reported" {
-    try expectMessages(Number(u8, .{}), null, &.{diagnostics.null_message});
-    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), null, &.{diagnostics.null_message});
+    try expectMessages(Number(u8, .{}), null, &.{.null_value});
+    try expectMessages(Number(u8, .{ .min = 10, .@"test" = even }), null, &.{.null_value});
 }
 
 test "optional: null is accepted and skips other checks" {
     const N = Number(u8, .{ .required = false, .min = 10, .@"test" = even });
     try expectMessages(N, null, &.{});
-    try expectMessages(N, 3, &.{ "must be at least 10", "must be even" });
+    try expectMessages(N, 3, &.{ .{ .min = .{ .int = 10 } }, .{ .custom = "must be even" } });
     try expectMessages(N, 12, &.{});
 }
 
@@ -330,31 +341,31 @@ test "validate accepts any input that coerces to the type" {
     try testing.expectEqual(@as(?u16, 200), result.value);
 }
 
-fn expectFromValue(comptime T: type, input: anytype, expected: ?T, message: ?[]const u8) !void {
+fn expectFromValue(comptime T: type, input: anytype, expected: ?T, code: ?diagnostics.Code) !void {
     var result = try Number(T, .{}).validate(testing.allocator, input);
     defer result.deinit();
     try testing.expectEqual(expected, result.value);
-    if (message) |m| {
+    if (code) |m| {
         try testing.expectEqual(@as(usize, 1), result.issues().len);
-        try testing.expectEqualStrings(m, result.issues()[0].message);
+        try testing.expectEqualDeep(m, result.issues()[0].code);
     } else try testing.expect(result.isValid());
 }
 
 test "validate converts numbers with the same rules as JSON" {
     try expectFromValue(u8, 255, 255, null);
-    try expectFromValue(u8, 300, null, "must be between 0 and 255");
-    try expectFromValue(u8, -1, null, "must be between 0 and 255");
-    try expectFromValue(u8, @as(u32, 300), null, "must be between 0 and 255");
+    try expectFromValue(u8, 300, null, .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } });
+    try expectFromValue(u8, -1, null, .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } });
+    try expectFromValue(u8, @as(u32, 300), null, .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } });
     try expectFromValue(i8, @as(i64, -128), -128, null);
     try expectFromValue(u8, 2.0, 2, null);
-    try expectFromValue(u8, 2.5, null, diagnostics.integer_message);
-    try expectFromValue(u8, @as(f64, 256), null, "must be between 0 and 255");
-    try expectFromValue(u8, std.math.nan(f32), null, "must be between 0 and 255");
+    try expectFromValue(u8, 2.5, null, .not_integer);
+    try expectFromValue(u8, @as(f64, 256), null, .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } });
+    try expectFromValue(u8, std.math.nan(f32), null, .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } });
     try expectFromValue(f32, 1, 1, null);
     try expectFromValue(f32, @as(u64, 1 << 40), 1 << 40, null);
-    try expectFromValue(f32, @as(f64, 1e39), null, "must be between -3.4028235e38 and 3.4028235e38");
-    try expectFromValue(f32, 1e39, null, "must be between -3.4028235e38 and 3.4028235e38");
-    try expectFromValue(f16, std.math.inf(f64), null, "must be between -65504 and 65504");
+    try expectFromValue(f32, @as(f64, 1e39), null, floatRange(f32));
+    try expectFromValue(f32, 1e39, null, floatRange(f32));
+    try expectFromValue(f16, std.math.inf(f64), null, floatRange(f16));
     try expectFromValue(f64, @as(f16, 0.5), 0.5, null);
 }
 
@@ -366,7 +377,7 @@ test "parseJson on a bare number" {
     var bad = try N.parseJson(testing.allocator, "11");
     defer bad.deinit();
     try testing.expectEqual(@as(?u8, null), bad.value);
-    try testing.expectEqualStrings("must be at most 10", bad.issues()[0].message);
+    try testing.expectEqualDeep(@as(diagnostics.Code, .{ .max = .{ .int = 10 } }), bad.issues()[0].code);
 }
 
 test "optional at the root: null is valid with no value" {
@@ -404,7 +415,7 @@ test "fmtNum" {
     try testing.expectEqualStrings("3.4028235e38", comptime fmtNum(f32, std.math.floatMax(f32)));
 }
 
-fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, messages: []const []const u8) !void {
+fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, messages: []const diagnostics.Code) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -412,7 +423,7 @@ fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, messages: [
     var diag: Diagnostics = .init(a);
     try testing.expectEqual(expected, try V.fromJson(a, node, &Path.root, &diag));
     try testing.expectEqual(messages.len, diag.issues().len);
-    for (messages, diag.issues()) |message, issue| try testing.expectEqualStrings(message, issue.message);
+    for (messages, diag.issues()) |message, issue| try testing.expectEqualDeep(message, issue.code);
 }
 
 test "fromJson converts integers" {
@@ -424,20 +435,20 @@ test "fromJson converts integers" {
 }
 
 test "fromJson reports integers outside the type's range" {
-    try expectJson(Number(u8, .{}), "256", null, &.{"must be between 0 and 255"});
-    try expectJson(Number(u32, .{}), "-1", null, &.{"must be between 0 and 4294967295"});
-    try expectJson(Number(i8, .{}), "-129", null, &.{"must be between -128 and 127"});
-    try expectJson(Number(u64, .{}), "18446744073709551616", null, &.{"must be between 0 and 18446744073709551615"});
-    try expectJson(Number(u8, .{}), "1e400", null, &.{"must be between 0 and 255"});
+    try expectJson(Number(u8, .{}), "256", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } }});
+    try expectJson(Number(u32, .{}), "-1", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 4294967295 } } }});
+    try expectJson(Number(i8, .{}), "-129", null, &.{.{ .out_of_range = .{ .min = .{ .int = -128 }, .max = .{ .int = 127 } } }});
+    try expectJson(Number(u64, .{}), "18446744073709551616", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 18446744073709551615 } } }});
+    try expectJson(Number(u8, .{}), "1e400", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } }});
 }
 
 test "fromJson accepts whole floats for integers" {
     try expectJson(Number(u8, .{}), "2.0", 2, &.{});
     try expectJson(Number(i8, .{}), "-1e2", -100, &.{});
-    try expectJson(Number(u8, .{}), "2.5", null, &.{diagnostics.integer_message});
-    try expectJson(Number(u8, .{}), "256.0", null, &.{"must be between 0 and 255"});
+    try expectJson(Number(u8, .{}), "2.5", null, &.{.not_integer});
+    try expectJson(Number(u8, .{}), "256.0", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } }});
     try expectJson(Number(u8, .{}), "-0.0", 0, &.{});
-    try expectJson(Number(u64, .{}), "1.8446744073709552e19", null, &.{"must be between 0 and 18446744073709551615"});
+    try expectJson(Number(u64, .{}), "1.8446744073709552e19", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 18446744073709551615 } } }});
 }
 
 test "fromJson converts floats" {
@@ -448,21 +459,21 @@ test "fromJson converts floats" {
 }
 
 test "fromJson reports floats outside the type's range" {
-    try expectJson(Number(f32, .{}), "1e39", null, &.{"must be between -3.4028235e38 and 3.4028235e38"});
-    try expectJson(Number(f16, .{}), "-70000", null, &.{"must be between -65504 and 65504"});
-    try expectJson(Number(f64, .{}), "1e400", null, &.{"must be between -1.7976931348623157e308 and 1.7976931348623157e308"});
+    try expectJson(Number(f32, .{}), "1e39", null, &.{floatRange(f32)});
+    try expectJson(Number(f16, .{}), "-70000", null, &.{floatRange(f16)});
+    try expectJson(Number(f64, .{}), "1e400", null, &.{floatRange(f64)});
 }
 
 test "fromJson reports non-numbers" {
-    try expectJson(Number(u8, .{}), "\"5\"", null, &.{diagnostics.number_message});
-    try expectJson(Number(f32, .{}), "true", null, &.{diagnostics.number_message});
-    try expectJson(Number(u8, .{}), "[1]", null, &.{diagnostics.number_message});
-    try expectJson(Number(u8, .{}), "{}", null, &.{diagnostics.number_message});
+    try expectJson(Number(u8, .{}), "\"5\"", null, &.{.not_number});
+    try expectJson(Number(f32, .{}), "true", null, &.{.not_number});
+    try expectJson(Number(u8, .{}), "[1]", null, &.{.not_number});
+    try expectJson(Number(u8, .{}), "{}", null, &.{.not_number});
 }
 
 test "nullable" {
     try expectMessages(Number(u8, .{ .nullable = true, .min = 10 }), null, &.{});
-    try expectMessages(Number(u8, .{ .nullable = true, .min = 10 }), 3, &.{"must be at least 10"});
+    try expectMessages(Number(u8, .{ .nullable = true, .min = 10 }), 3, &.{.{ .min = .{ .int = 10 } }});
     try testing.expectEqual(?u8, @import("../validator.zig").SlotType(Number(u8, .{ .nullable = true }), "x"));
     try testing.expectEqual(u8, @import("../validator.zig").SlotType(Number(u8, .{}), "x"));
 }
@@ -470,7 +481,7 @@ test "nullable" {
 test "parseJson on a bare null" {
     var rejected = try Number(u8, .{}).parseJson(testing.allocator, "null");
     defer rejected.deinit();
-    try testing.expectEqualStrings(diagnostics.null_message, rejected.issues()[0].message);
+    try testing.expectEqualDeep(@as(diagnostics.Code, .null_value), rejected.issues()[0].code);
     var accepted = try Number(u8, .{ .nullable = true }).parseJson(testing.allocator, "null");
     defer accepted.deinit();
     try testing.expect(accepted.isValid());
@@ -480,8 +491,8 @@ test "parseJson on a bare null" {
 test "fromJson validates the converted value" {
     const N = Number(u8, .{ .min = 18, .@"test" = even });
     try expectJson(N, "20", 20, &.{});
-    try expectJson(N, "17", 17, &.{ "must be at least 18", "must be even" });
-    try expectJson(N, "300", null, &.{"must be between 0 and 255"});
+    try expectJson(N, "17", 17, &.{ .{ .min = .{ .int = 18 } }, .{ .custom = "must be even" } });
+    try expectJson(N, "300", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } }});
 }
 
 test "out of memory does not leak" {
@@ -493,13 +504,13 @@ test "out of memory does not leak" {
     }.run, .{});
 }
 
-fn expectText(comptime V: type, text: []const u8, expected: ?V.Type, messages: []const []const u8) !void {
+fn expectText(comptime V: type, text: []const u8, expected: ?V.Type, messages: []const diagnostics.Code) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var diag: Diagnostics = .init(arena.allocator());
     try testing.expectEqual(expected, try V.fromText(arena.allocator(), text, &Path.root, &diag));
     try testing.expectEqual(messages.len, diag.issues().len);
-    for (messages, diag.issues()) |message, issue| try testing.expectEqualStrings(message, issue.message);
+    for (messages, diag.issues()) |message, issue| try testing.expectEqualDeep(message, issue.code);
 }
 
 test "fromText converts decimal strings" {
@@ -514,17 +525,17 @@ test "fromText converts decimal strings" {
 }
 
 test "fromText reports values outside the type" {
-    try expectText(Number(u8, .{}), "256", null, &.{"must be between 0 and 255"});
-    try expectText(Number(u8, .{}), "-1", null, &.{"must be between 0 and 255"});
-    try expectText(Number(u64, .{}), "18446744073709551616", null, &.{"must be between 0 and 18446744073709551615"});
-    try expectText(Number(u8, .{}), "2.5", null, &.{diagnostics.integer_message});
-    try expectText(Number(f16, .{}), "1e400", null, &.{"must be between -65504 and 65504"});
-    try expectText(Number(u8, .{ .min = 10 }), "3", 3, &.{"must be at least 10"});
+    try expectText(Number(u8, .{}), "256", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } }});
+    try expectText(Number(u8, .{}), "-1", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } }});
+    try expectText(Number(u64, .{}), "18446744073709551616", null, &.{.{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 18446744073709551615 } } }});
+    try expectText(Number(u8, .{}), "2.5", null, &.{.not_integer});
+    try expectText(Number(f16, .{}), "1e400", null, &.{floatRange(f16)});
+    try expectText(Number(u8, .{ .min = 10 }), "3", 3, &.{.{ .min = .{ .int = 10 } }});
 }
 
 test "fromText rejects anything that is not a plain decimal" {
     for ([_][]const u8{ "", " 1", "1 ", "1_000", "0x10", "inf", "nan", "-", "1.", ".5", "1e", "1e+", "abc", "++1" }) |text| {
-        try expectText(Number(u32, .{}), text, null, &.{diagnostics.number_message});
-        try expectText(Number(f64, .{}), text, null, &.{diagnostics.number_message});
+        try expectText(Number(u32, .{}), text, null, &.{.not_number});
+        try expectText(Number(f64, .{}), text, null, &.{.not_number});
     }
 }

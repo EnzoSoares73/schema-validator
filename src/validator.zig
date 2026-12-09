@@ -35,7 +35,7 @@ pub fn SlotType(comptime V: type, comptime what: []const u8) type {
 
 pub fn undefinedSlot(comptime V: type, comptime what: []const u8, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
     if (comptime isRequired(V)) {
-        try diag.add(path, diagnostics.required_message);
+        try diag.add(path, .required);
         return null;
     }
     return @as(SlotType(V, what), null);
@@ -43,7 +43,7 @@ pub fn undefinedSlot(comptime V: type, comptime what: []const u8, path: *const P
 
 fn nullSlot(comptime V: type, comptime what: []const u8, comptime accept: bool, path: *const Path, diag: *Diagnostics) Error!?SlotType(V, what) {
     if (!accept) {
-        try diag.add(path, diagnostics.null_message);
+        try diag.add(path, .null_value);
         return null;
     }
     return @as(SlotType(V, what), null);
@@ -100,7 +100,7 @@ pub fn fromFieldsSlot(comptime V: type, comptime what: []const u8, arena: std.me
     var found: ?[]const u8 = null;
     for (fields) |f| if (std.mem.eql(u8, f.name, name)) {
         if (found != null) {
-            try diag.add(path, diagnostics.repeated_message);
+            try diag.add(path, .repeated);
             return null;
         }
         found = f.value;
@@ -124,8 +124,8 @@ pub fn parseJsonLeaky(comptime V: type, arena: std.mem.Allocator, input: []const
     const node = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{ .allocate = .alloc_always }) catch |err| {
         try diag.add(&Path.root, switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.DuplicateField => diagnostics.duplicate_key_message,
-            else => diagnostics.invalid_json_message,
+            error.DuplicateField => .duplicate_key,
+            else => .invalid_json,
         });
         return finish(V, diag, null);
     };

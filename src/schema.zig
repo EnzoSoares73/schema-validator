@@ -141,7 +141,7 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             const object = switch (node) {
                 .object => |o| o,
                 else => {
-                    try diag.add(path, diagnostics.object_message);
+                    try diag.add(path, .not_object);
                     return null;
                 },
             };
@@ -218,10 +218,10 @@ test "validate and parseJson agree" {
     defer from_json.deinit();
     try testing.expectEqual(@TypeOf(from_value), @TypeOf(from_json));
     try expectIssues(&from_json, &.{
-        .{ .path = "name", .message = "must be at least 2 characters" },
-        .{ .path = "age", .message = "must be between 0 and 255" },
-        .{ .path = "address.number", .message = diagnostics.required_message },
-        .{ .path = "address.street", .message = "must be at least 1 character" },
+        .{ .path = "name", .code = .{ .min_length = 2 } },
+        .{ .path = "age", .code = .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } } },
+        .{ .path = "address.number", .code = .required },
+        .{ .path = "address.street", .code = .{ .min_length = 1 } },
     });
 }
 
@@ -235,15 +235,15 @@ test "collects every issue in field order with nested paths" {
     try testing.expect(!diag.isValid());
 
     const expected = [_]Issue{
-        .{ .path = "name", .message = "must be at least 2 characters" },
-        .{ .path = "age", .message = "must be at least 18" },
-        .{ .path = "address.number", .message = "must be at least 1" },
-        .{ .path = "address.street", .message = "must be at least 1 character" },
+        .{ .path = "name", .code = .{ .min_length = 2 } },
+        .{ .path = "age", .code = .{ .min = .{ .int = 18 } } },
+        .{ .path = "address.number", .code = .{ .min = .{ .int = 1 } } },
+        .{ .path = "address.street", .code = .{ .min_length = 1 } },
     };
     try testing.expectEqual(expected.len, diag.issues().len);
     for (expected, diag.issues()) |e, actual| {
         try testing.expectEqualStrings(e.path, actual.path);
-        try testing.expectEqualStrings(e.message, actual.message);
+        try testing.expectEqualDeep(e.code, actual.code);
     }
 }
 
@@ -307,7 +307,7 @@ test "optional fields accept a Zig null, required ones report it" {
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("age", diag.issues()[0].path);
-    try testing.expectEqualStrings(diagnostics.null_message, diag.issues()[0].message);
+    try testing.expectEqualDeep(@as(diagnostics.Code, .null_value), diag.issues()[0].code);
 }
 
 test "isRequired" {
@@ -338,13 +338,13 @@ test "missing required fields are reported as required" {
     defer diag.deinit();
 
     const expected = [_]Issue{
-        .{ .path = "name", .message = "is required" },
-        .{ .path = "address.number", .message = "is required" },
+        .{ .path = "name", .code = .required },
+        .{ .path = "address.number", .code = .required },
     };
     try testing.expectEqual(expected.len, diag.issues().len);
     for (expected, diag.issues()) |e, actual| {
         try testing.expectEqualStrings(e.path, actual.path);
-        try testing.expectEqualStrings(e.message, actual.message);
+        try testing.expectEqualDeep(e.code, actual.code);
     }
 }
 
@@ -353,21 +353,21 @@ test "missing nested schema is reported as required" {
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
     try testing.expectEqualStrings("address", diag.issues()[0].path);
-    try testing.expectEqualStrings("is required", diag.issues()[0].message);
+    try testing.expectEqualDeep(@as(diagnostics.Code, .required), diag.issues()[0].code);
 }
 
 test "custom validator type can be used in a schema" {
     const Even = struct {
         pub const Type = u8;
         pub fn fromValue(_: std.mem.Allocator, value: u8, path: *const Path, diag: *Diagnostics) Error!?u8 {
-            if (value % 2 != 0) try diag.add(path, "must be even");
+            if (value % 2 != 0) try diag.add(path, .{ .custom = "must be even" });
             return value;
         }
     };
     var diag = try Schema(.{ .n = Even }, .{}).validate(testing.allocator, .{ .n = @as(u8, 3) });
     defer diag.deinit();
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
-    try testing.expectEqualStrings("must be even", diag.issues()[0].message);
+    try testing.expectEqualDeep(@as(diagnostics.Code, .{ .custom = "must be even" }), diag.issues()[0].code);
 }
 
 test "Type mirrors the schema's fields and types" {
@@ -430,7 +430,7 @@ fn expectIssues(result: anytype, expected: []const Issue) !void {
     try testing.expectEqual(expected.len, result.issues().len);
     for (expected, result.issues()) |e, actual| {
         try testing.expectEqualStrings(e.path, actual.path);
-        try testing.expectEqualStrings(e.message, actual.message);
+        try testing.expectEqualDeep(e.code, actual.code);
     }
 }
 
@@ -454,10 +454,10 @@ test "parseJson collects conversion and validation issues together" {
     defer result.deinit();
     try testing.expect(result.value == null);
     try expectIssues(&result, &.{
-        .{ .path = "name", .message = "must be at least 2 characters" },
-        .{ .path = "age", .message = "must be between 0 and 255" },
-        .{ .path = "address.number", .message = diagnostics.number_message },
-        .{ .path = "address.street", .message = "must be at least 1 character" },
+        .{ .path = "name", .code = .{ .min_length = 2 } },
+        .{ .path = "age", .code = .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } } },
+        .{ .path = "address.number", .code = .not_number },
+        .{ .path = "address.street", .code = .{ .min_length = 1 } },
     });
 }
 
@@ -467,7 +467,7 @@ test "parseJson gives no value when only validation fails" {
     );
     defer result.deinit();
     try testing.expect(result.value == null);
-    try expectIssues(&result, &.{.{ .path = "age", .message = "must be at least 18" }});
+    try expectIssues(&result, &.{.{ .path = "age", .code = .{ .min = .{ .int = 18 } } }});
 }
 
 test "parseJson reports missing and null required fields" {
@@ -476,9 +476,9 @@ test "parseJson reports missing and null required fields" {
     );
     defer result.deinit();
     try expectIssues(&result, &.{
-        .{ .path = "name", .message = diagnostics.null_message },
-        .{ .path = "age", .message = diagnostics.required_message },
-        .{ .path = "address.number", .message = diagnostics.required_message },
+        .{ .path = "name", .code = .null_value },
+        .{ .path = "age", .code = .required },
+        .{ .path = "address.number", .code = .required },
     });
 }
 
@@ -512,8 +512,8 @@ test "required and nullable are independent in JSON" {
     var missing = try P.parseJson(testing.allocator, "{}");
     defer missing.deinit();
     try expectIssues(&missing, &.{
-        .{ .path = "plain", .message = diagnostics.required_message },
-        .{ .path = "nullable", .message = diagnostics.required_message },
+        .{ .path = "plain", .code = .required },
+        .{ .path = "nullable", .code = .required },
     });
 
     var nulls = try P.parseJson(testing.allocator,
@@ -521,8 +521,8 @@ test "required and nullable are independent in JSON" {
     );
     defer nulls.deinit();
     try expectIssues(&nulls, &.{
-        .{ .path = "plain", .message = diagnostics.null_message },
-        .{ .path = "optional", .message = diagnostics.null_message },
+        .{ .path = "plain", .code = .null_value },
+        .{ .path = "optional", .code = .null_value },
     });
 
     var ok = try P.parseJson(testing.allocator,
@@ -544,12 +544,12 @@ test "required and nullable in Zig input: a null counts as either" {
     var missing = try P.validate(testing.allocator, .{});
     defer missing.deinit();
     try expectIssues(&missing, &.{
-        .{ .path = "plain", .message = diagnostics.required_message },
-        .{ .path = "nullable", .message = diagnostics.required_message },
+        .{ .path = "plain", .code = .required },
+        .{ .path = "nullable", .code = .required },
     });
     var nulls = try P.validate(testing.allocator, .{ .plain = null, .optional = null, .nullable = null });
     defer nulls.deinit();
-    try expectIssues(&nulls, &.{.{ .path = "plain", .message = diagnostics.null_message }});
+    try expectIssues(&nulls, &.{.{ .path = "plain", .code = .null_value }});
 }
 
 test "a Type value always passes its own schema" {
@@ -592,15 +592,15 @@ test "nullable and optional nested schemas" {
     );
     defer bad.deinit();
     try expectIssues(&bad, &.{
-        .{ .path = "home", .message = diagnostics.required_message },
-        .{ .path = "work", .message = diagnostics.null_message },
+        .{ .path = "home", .code = .required },
+        .{ .path = "work", .code = .null_value },
     });
 
     var nested = try P.parseJson(testing.allocator,
         \\{"home": {"number": 0, "street": "x"}}
     );
     defer nested.deinit();
-    try expectIssues(&nested, &.{.{ .path = "home.number", .message = "must be at least 1" }});
+    try expectIssues(&nested, &.{.{ .path = "home.number", .code = .{ .min = .{ .int = 1 } } }});
 }
 
 test "Schema accepts another Schema like Array does" {
@@ -633,20 +633,20 @@ test "booleans in a schema" {
     );
     defer bad.deinit();
     try expectIssues(&bad, &.{
-        .{ .path = "terms", .message = "must be true" },
-        .{ .path = "newsletter", .message = diagnostics.boolean_message },
-        .{ .path = "flags[0]", .message = diagnostics.boolean_message },
+        .{ .path = "terms", .code = .{ .equals = true } },
+        .{ .path = "newsletter", .code = .not_boolean },
+        .{ .path = "flags[0]", .code = .not_boolean },
     });
 
     var zig = try Settings.validate(testing.allocator, .{ .terms = false, .flags = .{true} });
     defer zig.deinit();
-    try expectIssues(&zig, &.{.{ .path = "terms", .message = "must be true" }});
+    try expectIssues(&zig, &.{.{ .path = "terms", .code = .{ .equals = true } }});
 }
 
 test "nullable schema at the root" {
     var rejected = try Address.parseJson(testing.allocator, "null");
     defer rejected.deinit();
-    try expectIssues(&rejected, &.{.{ .path = "", .message = diagnostics.null_message }});
+    try expectIssues(&rejected, &.{.{ .path = "", .code = .null_value }});
     var accepted = try Schema(Address, .{ .nullable = true }).parseJson(testing.allocator, "null");
     defer accepted.deinit();
     try testing.expect(accepted.isValid());
@@ -659,7 +659,7 @@ test "parseJson validates present optional fields" {
         \\{"nickname": "A"}
     );
     defer result.deinit();
-    try expectIssues(&result, &.{.{ .path = "nickname", .message = "must be at least 2 characters" }});
+    try expectIssues(&result, &.{.{ .path = "nickname", .code = .{ .min_length = 2 } }});
 }
 
 test "parseJson ignores unknown keys" {
@@ -673,13 +673,13 @@ test "parseJson ignores unknown keys" {
 test "parseJson reports non-objects" {
     var top = try User.parseJson(testing.allocator, "[1, 2]");
     defer top.deinit();
-    try expectIssues(&top, &.{.{ .path = "", .message = diagnostics.object_message }});
+    try expectIssues(&top, &.{.{ .path = "", .code = .not_object }});
 
     var nested = try User.parseJson(testing.allocator,
         \\{"name": "Ana", "age": 30, "address": "Main St"}
     );
     defer nested.deinit();
-    try expectIssues(&nested, &.{.{ .path = "address", .message = diagnostics.object_message }});
+    try expectIssues(&nested, &.{.{ .path = "address", .code = .not_object }});
 }
 
 test "parseJson reports invalid JSON" {
@@ -688,7 +688,7 @@ test "parseJson reports invalid JSON" {
         var result = try User.parseJson(testing.allocator, input);
         defer result.deinit();
         try testing.expect(result.value == null);
-        try expectIssues(&result, &.{.{ .path = "", .message = diagnostics.invalid_json_message }});
+        try expectIssues(&result, &.{.{ .path = "", .code = .invalid_json }});
     }
 }
 
@@ -697,7 +697,7 @@ test "parseJson reports duplicate keys" {
         \\{"number": 1, "number": 2, "street": "x"}
     );
     defer result.deinit();
-    try expectIssues(&result, &.{.{ .path = "", .message = diagnostics.duplicate_key_message }});
+    try expectIssues(&result, &.{.{ .path = "", .code = .duplicate_key }});
 }
 
 test "parseJson result does not borrow from the input" {
@@ -754,11 +754,11 @@ test "parseFields reports missing, repeated and invalid values" {
     defer result.deinit();
     try testing.expect(result.value == null);
     try expectIssues(&result, &.{
-        .{ .path = "q", .message = diagnostics.required_message },
-        .{ .path = "page", .message = "must be at least 1" },
-        .{ .path = "exact", .message = diagnostics.repeated_message },
-        .{ .path = "tags", .message = "must have at most 2 items" },
-        .{ .path = "ids[1]", .message = diagnostics.number_message },
+        .{ .path = "q", .code = .required },
+        .{ .path = "page", .code = .{ .min = .{ .int = 1 } } },
+        .{ .path = "exact", .code = .repeated },
+        .{ .path = "tags", .code = .{ .max_items = 2 } },
+        .{ .path = "ids[1]", .code = .not_number },
     });
 }
 
@@ -793,13 +793,13 @@ test "Leaky variants allocate in the caller's arena" {
 
     const from_value = try User.validateLeaky(a, .{ .name = "A", .age = 30, .address = .{ .number = 1, .street = "x" } });
     try testing.expect(from_value.value == null);
-    try expectIssues(&from_value, &.{.{ .path = "name", .message = "must be at least 2 characters" }});
+    try expectIssues(&from_value, &.{.{ .path = "name", .code = .{ .min_length = 2 } }});
 
     const from_fields = try Query.parseFieldsLeaky(a, &[_]Field{.{ .name = "q", .value = "zig" }, .{ .name = "ids", .value = "7" }});
     try testing.expectEqual(@as(u8, 7), from_fields.value.?.ids.?[0]);
 
     const invalid = try User.parseJsonLeaky(a, "{");
-    try expectIssues(&invalid, &.{.{ .path = "", .message = diagnostics.invalid_json_message }});
+    try expectIssues(&invalid, &.{.{ .path = "", .code = .invalid_json }});
 }
 
 test "Leaky variants out of memory return the error" {
@@ -857,9 +857,9 @@ test "arrays in a schema: validate reports indexed paths" {
     });
     defer diag.deinit();
     try expectIssues(&diag, &.{
-        .{ .path = "tags[1]", .message = "must be at least 1 character" },
-        .{ .path = "addresses[1].number", .message = "must be at least 1" },
-        .{ .path = "addresses[1].street", .message = "must be at least 1 character" },
+        .{ .path = "tags[1]", .code = .{ .min_length = 1 } },
+        .{ .path = "addresses[1].number", .code = .{ .min = .{ .int = 1 } } },
+        .{ .path = "addresses[1].street", .code = .{ .min_length = 1 } },
     });
 }
 
@@ -897,12 +897,12 @@ test "arrays in a schema: parseJson reports indexed paths" {
     defer result.deinit();
     try testing.expect(result.value == null);
     try expectIssues(&result, &.{
-        .{ .path = "tags", .message = "must have at most 3 items" },
-        .{ .path = "tags[2]", .message = "must be at least 1 character" },
-        .{ .path = "tags[3]", .message = diagnostics.string_message },
-        .{ .path = "addresses[1].number", .message = diagnostics.required_message },
-        .{ .path = "addresses[1].street", .message = diagnostics.string_message },
-        .{ .path = "addresses[2]", .message = diagnostics.object_message },
+        .{ .path = "tags", .code = .{ .max_items = 3 } },
+        .{ .path = "tags[2]", .code = .{ .min_length = 1 } },
+        .{ .path = "tags[3]", .code = .not_string },
+        .{ .path = "addresses[1].number", .code = .required },
+        .{ .path = "addresses[1].street", .code = .not_string },
+        .{ .path = "addresses[2]", .code = .not_object },
     });
 }
 
@@ -915,7 +915,7 @@ test "top-level array paths start with an index" {
     , .{});
     var diag: Diagnostics = .init(arena.allocator());
     try testing.expect(try Addresses.fromJson(arena.allocator(), node, &Path.root, &diag) != null);
-    try expectIssues(&diag, &.{.{ .path = "[0].number", .message = "must be at least 1" }});
+    try expectIssues(&diag, &.{.{ .path = "[0].number", .code = .{ .min = .{ .int = 1 } } }});
 }
 
 test "optional nested schema value is unwrapped before validation" {
@@ -926,7 +926,7 @@ test "optional nested schema value is unwrapped before validation" {
     try testing.expect(empty.isValid());
     var bad = try S.validate(testing.allocator, S.Type{ .home = .{ .number = 0, .street = "x" } });
     defer bad.deinit();
-    try expectIssues(&bad, &.{.{ .path = "home.number", .message = "must be at least 1" }});
+    try expectIssues(&bad, &.{.{ .path = "home.number", .code = .{ .min = .{ .int = 1 } } }});
 }
 
 test "parseJson with arrays out of memory at any point does not leak" {

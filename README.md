@@ -33,7 +33,7 @@ pub fn main() !void {
         std.debug.print("Username: {s}\n", .{ user.username });
         std.debug.print("Age: {s}\n", .{ user.age });
     } else for (result.issues()) |issue| {
-        std.debug.print("{s}: {s}\n", .{ issue.path, issue.message });
+        std.debug.print("{s}: {f}\n", .{ issue.path, issue.code });
     }
 }
 
@@ -78,7 +78,7 @@ pub fn main() !void {
         std.debug.print("Username: {s}\n", .{user.username});
         std.debug.print("Age: {s}\n", .{user.age});
     } else for (result.issues()) |issue| {
-        std.debug.print("{s}: {s}\n", .{ issue.path, issue.message });
+        std.debug.print("{s}: {f}\n", .{ issue.path, issue.code });
     }
 }
 
@@ -225,7 +225,9 @@ Both functions return `Result(S.Type)`:
 
 - `value: ?S.Type` is set only when validation succeeds
 - `isValid()`
-- `issues()` returns a `[]const Issue`, where each issue has a `path` and a `message`
+- `issues()` returns a `[]const Issue`, where each issue has a `path` and a `code`. `code` is a
+  `Code` union, such as `.required` or `.{ .min_length = 3 }`; format it with `{f}` for the
+  default English message
 - `deinit()` frees everything, including `value`
 
 Malformed JSON is reported as an issue and does not return an error. The only error is `error.OutOfMemory`.
