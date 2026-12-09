@@ -2,8 +2,6 @@ const std = @import("std");
 const fmt = std.fmt.comptimePrint;
 const diagnostics = @import("../diagnostics.zig");
 const validator = @import("../validator.zig");
-const Result = @import("../result.zig").Result;
-const LeakyResult = @import("../result.zig").LeakyResult;
 const Diagnostics = diagnostics.Diagnostics;
 const Error = diagnostics.Error;
 const Path = diagnostics.Path;
@@ -14,20 +12,18 @@ pub fn ArrayConfig(comptime Item: type) type {
         nullable: bool = false,
         min: ?usize = null,
         max: ?usize = null,
-        @"test": ?*const fn (value: []const Item) ?[]const u8 = null,
+        @"test": ?*const fn (value: []const Item) ?diagnostics.Code = null,
     };
 }
 
-pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V, "array item"))) type {
-    if (!validator.isValidator(V))
-        @compileError("Array expects a validator type (a type with `Type` and `fromValue` declarations), got " ++ @typeName(V));
+pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V))) type {
+    validator.assertValidator(V);
     if (config.min != null and config.max != null and config.min.? > config.max.?)
         @compileError(fmt("min ({d}) is greater than max ({d})", .{ config.min.?, config.max.? }));
 
-    const Item = validator.SlotType(V, "array item");
+    const Item = validator.SlotType(V);
 
     return struct {
-        const Self = @This();
         pub const Type = []const Item;
         pub const required = config.required;
         pub const nullable = config.nullable;
@@ -35,64 +31,18 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
 
         pub fn writeJson(value: Type, jw: *std.json.Stringify) std.json.Stringify.Error!void {
             try jw.beginArray();
-            for (value) |v| try validator.writeJsonSlot(V, "array item", v, jw);
+            for (value) |v| try validator.writeJsonSlot(V, v, jw);
             try jw.endArray();
         }
 
-        pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
-            return validator.validate(Self, allocator, input);
-        }
-
-        pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
-            return validator.parseJson(Self, allocator, input);
-        }
-
-        pub fn validateLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
-            return validator.validateLeaky(Self, arena, input);
-        }
-
-        pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
-            return validator.parseJsonLeaky(Self, arena, input);
-        }
-
-        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
-            return validator.stringify(Self, value, options, writer);
-        }
-
-        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
-            return validator.stringifyAlloc(Self, allocator, value, options);
-        }
-
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
-            const Input = @TypeOf(input);
-            const info = @typeInfo(Input);
+            const info = @typeInfo(@TypeOf(input));
             if (info == .pointer and info.pointer.size == .one and @typeInfo(info.pointer.child) == .@"struct")
                 return fromValue(arena, input.*, path, diag);
-
-            try checkLength(input.len, path, diag);
-            const items = try arena.alloc(Item, input.len);
-            var complete = true;
-            if (info == .@"struct") {
-                inline for (0..input.len) |i| {
-                    if (!try convertItem(arena, input[i], &items[i], path, i, diag)) complete = false;
-                }
-            } else {
-                for (input, 0..) |item, i| {
-                    if (!try convertItem(arena, item, &items[i], path, i, diag)) complete = false;
-                }
-            }
-            if (!complete) return null;
-            try checkTest(items, path, diag);
-            return items;
+            return collect(arena, input, path, diag, validator.fromValueSlot);
         }
 
-        fn convertItem(arena: std.mem.Allocator, input: anytype, out: *Item, path: *const Path, i: usize, diag: *Diagnostics) Error!bool {
-            const item_path = path.index(i);
-            out.* = try validator.fromValueSlot(V, "array item", arena, input, &item_path, diag) orelse return false;
-            return true;
-        }
-
-        pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?[]const Item {
+        pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?Type {
             const nodes = switch (node) {
                 .array => |a| a.items,
                 else => {
@@ -100,61 +50,54 @@ pub fn Array(comptime V: type, comptime config: ArrayConfig(validator.SlotType(V
                     return null;
                 },
             };
-            try checkLength(nodes.len, path, diag);
-            const items = try arena.alloc(Item, nodes.len);
-            var complete = true;
-            for (nodes, items, 0..) |item_node, *item, i| {
-                const item_path = path.index(i);
-                if (try validator.fromJsonSlot(V, "array item", arena, item_node, &item_path, diag)) |v| item.* = v else complete = false;
-            }
-            if (!complete) return null;
-            try checkTest(items, path, diag);
-            return items;
+            return collect(arena, nodes, path, diag, validator.fromJsonSlot);
         }
 
         pub fn fromTexts(arena: std.mem.Allocator, texts: []const []const u8, path: *const Path, diag: *Diagnostics) Error!?Type {
-            try checkLength(texts.len, path, diag);
-            const items = try arena.alloc(Item, texts.len);
+            return collect(arena, texts, path, diag, validator.fromTextSlot);
+        }
+
+        fn collect(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics, comptime slot: anytype) Error!?Type {
+            if (config.min) |m| if (input.len < m) try diag.add(path, .{ .min_items = m });
+            if (config.max) |m| if (input.len > m) try diag.add(path, .{ .max_items = m });
+            const items = try arena.alloc(Item, input.len);
             var complete = true;
-            for (texts, items, 0..) |text, *item, i| {
-                const item_path = path.index(i);
-                if (try validator.fromTextSlot(V, "array item", arena, text, &item_path, diag)) |v| item.* = v else complete = false;
+            // A tuple's items can have different types, so it needs an inline loop.
+            if (@typeInfo(@TypeOf(input)) == .@"struct") {
+                inline for (0..input.len) |i| {
+                    if (!try collectItem(arena, input[i], &items[i], path, i, diag, slot)) complete = false;
+                }
+            } else {
+                for (input, items, 0..) |item, *out, i| {
+                    if (!try collectItem(arena, item, out, path, i, diag, slot)) complete = false;
+                }
             }
             if (!complete) return null;
-            try checkTest(items, path, diag);
+            if (config.@"test") |t| if (t(items)) |code| try diag.add(path, code);
             return items;
         }
 
-        fn checkLength(len: usize, path: *const Path, diag: *Diagnostics) Error!void {
-            if (config.min) |m| if (len < m) try diag.add(path, .{ .min_items = m });
-            if (config.max) |m| if (len > m) try diag.add(path, .{ .max_items = m });
-        }
-
-        fn checkTest(value: []const Item, path: *const Path, diag: *Diagnostics) Error!void {
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, .{ .custom = message });
+        fn collectItem(arena: std.mem.Allocator, input: anytype, out: *Item, path: *const Path, i: usize, diag: *Diagnostics, comptime slot: anytype) Error!bool {
+            const item_path = path.index(i);
+            out.* = try slot(V, arena, input, &item_path, diag) orelse return false;
+            return true;
         }
     };
 }
 
 const testing = std.testing;
+const tst = @import("../testing.zig");
 const Number = @import("number.zig").Number;
 const String = @import("string.zig").String;
 
-fn expectIssues(diag: anytype, expected: []const diagnostics.Issue) !void {
-    try testing.expectEqual(expected.len, diag.issues().len);
-    for (expected, diag.issues()) |e, actual| {
-        try testing.expectEqualStrings(e.path, actual.path);
-        try testing.expectEqualDeep(e.code, actual.code);
-    }
+fn expectMessages(comptime V: type, value: ?V.Type, expected: []const tst.Expected) !void {
+    const diag_owned = try validator.validate(V, testing.allocator, value);
+    defer diag_owned.deinit();
+    const diag = diag_owned.result;
+    try tst.expectIssues(diag.issues(), expected);
 }
 
-fn expectMessages(comptime V: type, value: ?V.Type, expected: []const diagnostics.Issue) !void {
-    var diag = try V.validate(testing.allocator, value);
-    defer diag.deinit();
-    try expectIssues(&diag, expected);
-}
-
-fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, issues: []const diagnostics.Issue) !void {
+fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, issues: []const tst.Expected) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -162,11 +105,11 @@ fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, issues: []c
     var diag: Diagnostics = .init(a);
     const actual = try V.fromJson(a, node, &Path.root, &diag);
     if (expected) |e| try testing.expectEqualDeep(e, actual.?) else try testing.expect(actual == null);
-    try expectIssues(&diag, issues);
+    try tst.expectIssues(diag.issues(), issues);
 }
 
-fn sorted(value: []const u8) ?[]const u8 {
-    return if (std.sort.isSorted(u8, value, {}, std.sort.asc(u8))) null else "must be sorted";
+fn sorted(value: []const u8) ?diagnostics.Code {
+    return if (std.sort.isSorted(u8, value, {}, std.sort.asc(u8))) null else .{ .custom = "must be sorted" };
 }
 
 test "Type is a slice of the item's Type" {
@@ -230,7 +173,7 @@ test "fromValue uses the given path" {
     const user = Path.root.field("user");
     const tags = user.field("tags");
     _ = try Array(String(.{ .min = 1 }), .{}).fromValue(arena.allocator(), &.{ "a", "" }, &tags, &diag);
-    try expectIssues(&diag, &.{.{ .path = "user.tags[1]", .code = .{ .min_length = 1 } }});
+    try tst.expectIssues(diag.issues(), &.{.{ .path = "user.tags[1]", .code = .{ .min_length = 1 } }});
 }
 
 test "fromJson converts every item" {
@@ -271,10 +214,11 @@ test "fromJson runs the custom test only when every item converted" {
 
 test "validate returns a copy of the items" {
     var source = [_]u8{ 1, 2, 3 };
-    var result = try Array(Number(u8, .{}), .{}).validate(testing.allocator, &source);
-    defer result.deinit();
+    const result_owned = try validator.validate(Array(Number(u8, .{}), .{}), testing.allocator, &source);
+    defer result_owned.deinit();
+    const result = result_owned.result;
     source[0] = 99;
-    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, result.value.?);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, result.ok);
 }
 
 test "validate accepts arrays, slices and tuples" {
@@ -282,28 +226,31 @@ test "validate accepts arrays, slices and tuples" {
     const array: [2]u16 = .{ 1, 2 };
     const slice: []const u16 = &array;
     inline for (.{ array, &array, slice, .{ 1, 2 }, &.{ 1, 2 } }) |input| {
-        var result = try A.validate(testing.allocator, input);
-        defer result.deinit();
-        try testing.expectEqualSlices(u16, &.{ 1, 2 }, result.value.?);
+        const result_owned = try validator.validate(A, testing.allocator, input);
+        defer result_owned.deinit();
+        const result = result_owned.result;
+        try testing.expectEqualSlices(u16, &.{ 1, 2 }, result.ok);
     }
 }
 
 test "validate converts items of a different type" {
-    var result = try Array(Number(u16, .{}), .{}).validate(testing.allocator, [_]u8{ 1, 2 });
-    defer result.deinit();
-    try testing.expectEqualSlices(u16, &.{ 1, 2 }, result.value.?);
+    const result_owned = try validator.validate(Array(Number(u16, .{}), .{}), testing.allocator, [_]u8{ 1, 2 });
+    defer result_owned.deinit();
+    const result = result_owned.result;
+    try testing.expectEqualSlices(u16, &.{ 1, 2 }, result.ok);
 }
 
 test "parseJson on a bare array" {
-    var result = try Array(Number(u8, .{}), .{ .min = 1 }).parseJson(testing.allocator, "[1, 2]");
-    defer result.deinit();
-    try testing.expectEqualSlices(u8, &.{ 1, 2 }, result.value.?);
+    const result_owned = try validator.parseJson(Array(Number(u8, .{}), .{ .min = 1 }), testing.allocator, "[1, 2]");
+    defer result_owned.deinit();
+    const result = result_owned.result;
+    try testing.expectEqualSlices(u8, &.{ 1, 2 }, result.ok);
 }
 
 test "out of memory does not leak" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var diag = try Array(Number(u8, .{ .min = 10 }), .{ .min = 5 }).validate(allocator, &.{ 1, 20, 3 });
+            var diag = try validator.validate(Array(Number(u8, .{ .min = 10 }), .{ .min = 5 }), allocator, &.{ 1, 20, 3 });
             diag.deinit();
         }
     }.run, .{});

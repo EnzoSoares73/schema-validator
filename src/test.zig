@@ -11,6 +11,7 @@ test {
     _ = @import("validators/boolean.zig");
     _ = @import("validators/ref.zig");
     _ = @import("validator.zig");
+    _ = @import("testing.zig");
 
     std.testing.refAllDecls(@This());
 }

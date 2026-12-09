@@ -8,13 +8,13 @@ const Array = sv.Array;
 const Boolean = sv.Boolean;
 const Ref = sv.Ref;
 
-fn noSpaces(value: []const u8) ?[]const u8 {
-    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else "must not contain spaces";
+fn noSpaces(value: []const u8) ?sv.Code {
+    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else .{ .custom = "must not contain spaces" };
 }
 
-fn unique(tags: []const []const u8) ?[]const u8 {
+fn unique(tags: []const []const u8) ?sv.Code {
     for (tags, 0..) |a, i| {
-        for (tags[i + 1 ..]) |b| if (std.mem.eql(u8, a, b)) return "must not contain duplicates";
+        for (tags[i + 1 ..]) |b| if (std.mem.eql(u8, a, b)) return .{ .custom = "must not contain duplicates" };
     }
     return null;
 }
@@ -90,28 +90,28 @@ pub fn main() !void {
 
     std.debug.print("== 1. parseJson with valid input ==\n", .{});
     {
-        var result = try User.parseJson(allocator, valid_json);
-        defer result.deinit();
-        try report(allocator, &result);
+        const parsed = try User.parseJson(allocator, valid_json);
+        defer parsed.deinit();
+        try report(allocator, parsed.result);
     }
 
     std.debug.print("\n== 2. parseJson with invalid input ==\n", .{});
     {
-        var result = try User.parseJson(allocator, invalid_json);
-        defer result.deinit();
-        try report(allocator, &result);
+        const parsed = try User.parseJson(allocator, invalid_json);
+        defer parsed.deinit();
+        try report(allocator, parsed.result);
     }
 
     std.debug.print("\n== 3. parseJson with malformed JSON ==\n", .{});
     {
-        var result = try User.parseJson(allocator, "{\"username\": ");
-        defer result.deinit();
-        try report(allocator, &result);
+        const parsed = try User.parseJson(allocator, "{\"username\": ");
+        defer parsed.deinit();
+        try report(allocator, parsed.result);
     }
 
     std.debug.print("\n== 4. validate a Zig value ==\n", .{});
     {
-        var result = try User.validate(allocator, .{
+        const parsed = try User.validate(allocator, .{
             .username = "carla",
             .age = 42,
             .manager_id = 7,
@@ -121,13 +121,13 @@ pub fn main() !void {
             .addresses = .{.{ .street = "Main St", .number = 10 }},
             .billing = .{ .street = "Bill St", .number = 1 },
         });
-        defer result.deinit();
-        try report(allocator, &result);
+        defer parsed.deinit();
+        try report(allocator, parsed.result);
     }
 
     std.debug.print("\n== 5. validate an invalid Zig value ==\n", .{});
     {
-        var result = try User.validate(allocator, .{
+        const parsed = try User.validate(allocator, .{
             .username = "bob",
             .age = 300,
             .manager_id = null,
@@ -139,27 +139,27 @@ pub fn main() !void {
                 .{ .street = "", .number = 1.5, .zip = "123" },
             },
         });
-        defer result.deinit();
-        try report(allocator, &result);
+        defer parsed.deinit();
+        try report(allocator, parsed.result);
     }
 
     std.debug.print("\n== 6. recursive schema ==\n", .{});
     {
-        var result = try Category.parseJson(allocator,
+        const parsed = try Category.parseJson(allocator,
             \\{"name": "root", "children": [
             \\  {"name": "books", "children": [{"name": "fiction", "children": []}]},
             \\  {"name": "music", "children": []}
             \\]}
         );
-        defer result.deinit();
-        printCategory(result.value.?, 0);
+        defer parsed.deinit();
+        printCategory(parsed.result.ok, 0);
     }
     {
-        var result = try Category.parseJson(allocator,
+        const parsed = try Category.parseJson(allocator,
             \\{"name": "root", "children": [{"name": "", "children": [{"name": "x", "children": "none"}]}]}
         );
-        defer result.deinit();
-        for (result.issues()) |issue| std.debug.print("  {f}\n", .{issue});
+        defer parsed.deinit();
+        for (parsed.result.issues()) |issue| std.debug.print("  {f}\n", .{issue});
     }
 }
 
@@ -169,11 +169,14 @@ fn printCategory(category_value: Category.Type, depth: usize) void {
     for (category_value.children) |child| printCategory(child.value.*, depth + 1);
 }
 
-fn report(allocator: std.mem.Allocator, result: *const sv.Result(User.Type)) !void {
-    const user = result.value orelse {
-        std.debug.print("{d} issue(s):\n", .{result.issues().len});
-        for (result.issues()) |issue| std.debug.print("  {f}\n", .{issue});
-        return;
+fn report(allocator: std.mem.Allocator, result: sv.Result(User.Type)) !void {
+    const user = switch (result) {
+        .ok => |user| user,
+        .invalid => |issues| {
+            std.debug.print("{d} issue(s):\n", .{issues.len});
+            for (issues) |issue| std.debug.print("  {f}\n", .{issue});
+            return;
+        },
     };
 
     std.debug.print("valid: {s}, {d} years old, score {d}\n", .{ user.username, user.age, user.score });

@@ -3,66 +3,33 @@ const mvzr = @import("mvzr");
 const fmt = std.fmt.comptimePrint;
 const diagnostics = @import("../diagnostics.zig");
 const validator = @import("../validator.zig");
-const Result = @import("../result.zig").Result;
-const LeakyResult = @import("../result.zig").LeakyResult;
 const Diagnostics = diagnostics.Diagnostics;
 const Path = diagnostics.Path;
 const Error = diagnostics.Error;
-
-pub const RegexConfig = struct {
-    pattern: []const u8,
-    message: ?[]const u8 = null,
-};
 
 pub const StringConfig = struct {
     required: bool = true,
     nullable: bool = false,
     min: ?usize = null,
     max: ?usize = null,
-    regex: ?RegexConfig = null,
+    pattern: ?diagnostics.Pattern = null,
     one_of: ?[]const []const u8 = null,
     not_one_of: ?[]const []const u8 = null,
-    @"test": ?*const fn (value: []const u8) ?[]const u8 = null,
+    @"test": ?*const fn (value: []const u8) ?diagnostics.Code = null,
 };
 
 pub fn String(comptime config: StringConfig) type {
     if (config.min != null and config.max != null and config.min.? > config.max.?)
         @compileError(fmt("min ({d}) is greater than max ({d})", .{ config.min.?, config.max.? }));
 
-    const pattern: diagnostics.Pattern = if (config.regex) |r| .{ .pattern = r.pattern, .message = r.message } else undefined;
-    const regex = if (config.regex) |r| compilePattern(r.pattern) else {};
+    const regex = if (config.pattern) |p| compilePattern(p.regex) else {};
     if (config.one_of) |options| if (options.len == 0) @compileError("one_of must have at least one option");
     if (config.not_one_of) |options| if (options.len == 0) @compileError("not_one_of must have at least one option");
 
     return struct {
-        const Self = @This();
         pub const Type = []const u8;
         pub const required = config.required;
         pub const nullable = config.nullable;
-
-        pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
-            return validator.validate(Self, allocator, input);
-        }
-
-        pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
-            return validator.parseJson(Self, allocator, input);
-        }
-
-        pub fn validateLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
-            return validator.validateLeaky(Self, arena, input);
-        }
-
-        pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
-            return validator.parseJsonLeaky(Self, arena, input);
-        }
-
-        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
-            return validator.stringify(Self, value, options, writer);
-        }
-
-        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
-            return validator.stringifyAlloc(Self, allocator, value, options);
-        }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             _ = arena;
@@ -86,8 +53,8 @@ pub fn String(comptime config: StringConfig) type {
             }
             if (config.one_of) |options| if (!isOneOf(options, value)) try diag.add(path, .{ .one_of = options });
             if (config.not_one_of) |options| if (isOneOf(options, value)) try diag.add(path, .{ .not_one_of = options });
-            if (config.regex != null and !regex.isMatch(value)) try diag.add(path, .{ .pattern = pattern });
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, .{ .custom = message });
+            if (config.pattern) |p| if (!regex.isMatch(value)) try diag.add(path, .{ .pattern = p });
+            if (config.@"test") |t| if (t(value)) |code| try diag.add(path, code);
         }
 
         pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?[]const u8 {
@@ -123,19 +90,21 @@ fn CompiledPattern(comptime pattern: []const u8) type {
 }
 
 const testing = std.testing;
+const tst = @import("../testing.zig");
 
 fn expectMessages(comptime V: type, value: ?[]const u8, expected: []const diagnostics.Code) !void {
-    var diag = try V.validate(testing.allocator, value);
-    defer diag.deinit();
+    const diag_owned = try validator.validate(V, testing.allocator, value);
+    defer diag_owned.deinit();
+    const diag = diag_owned.result;
     try testing.expectEqual(expected.len, diag.issues().len);
     for (expected, diag.issues()) |message, issue| {
-        try testing.expectEqualStrings("", issue.path);
+        try tst.expectPath("", issue);
         try testing.expectEqualDeep(message, issue.code);
     }
 }
 
-fn noSpaces(value: []const u8) ?[]const u8 {
-    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else "must not contain spaces";
+fn noSpaces(value: []const u8) ?diagnostics.Code {
+    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else .{ .custom = "must not contain spaces" };
 }
 
 test "no config accepts anything" {
@@ -196,44 +165,44 @@ test "custom test runs regardless of other failures" {
 }
 
 test "pattern matches anywhere unless anchored" {
-    const S = String(.{ .regex = .{ .pattern = "[0-9]+" } });
+    const S = String(.{ .pattern = .{ .regex = "[0-9]+" } });
     try expectMessages(S, "abc123", &.{});
-    try expectMessages(S, "abc", &.{.{ .pattern = .{ .pattern = "[0-9]+" } }});
+    try expectMessages(S, "abc", &.{.{ .pattern = .{ .regex = "[0-9]+" } }});
 
-    const Anchored = String(.{ .regex = .{ .pattern = "^[a-z]+$" } });
+    const Anchored = String(.{ .pattern = .{ .regex = "^[a-z]+$" } });
     try expectMessages(Anchored, "hello", &.{});
-    try expectMessages(Anchored, "hello1", &.{.{ .pattern = .{ .pattern = "^[a-z]+$" } }});
-    try expectMessages(Anchored, "", &.{.{ .pattern = .{ .pattern = "^[a-z]+$" } }});
+    try expectMessages(Anchored, "hello1", &.{.{ .pattern = .{ .regex = "^[a-z]+$" } }});
+    try expectMessages(Anchored, "", &.{.{ .pattern = .{ .regex = "^[a-z]+$" } }});
 }
 
 test "pattern supports classes, groups and alternation" {
-    const Email = String(.{ .regex = .{ .pattern = "^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$" } });
+    const Email = String(.{ .pattern = .{ .regex = "^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$" } });
     try expectMessages(Email, "ana.silva@example.com", &.{});
-    try expectMessages(Email, "ana@example.net", &.{.{ .pattern = .{ .pattern = "^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$" } }});
-    try expectMessages(Email, "ana@examplexcom", &.{.{ .pattern = .{ .pattern = "^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$" } }});
+    try expectMessages(Email, "ana@example.net", &.{.{ .pattern = .{ .regex = "^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$" } }});
+    try expectMessages(Email, "ana@examplexcom", &.{.{ .pattern = .{ .regex = "^[a-z0-9._]+@[a-z0-9]+\\.(com|org)$" } }});
 }
 
 test "pattern anchors work on empty input" {
-    const S = String(.{ .regex = .{ .pattern = "^$" } });
+    const S = String(.{ .pattern = .{ .regex = "^$" } });
     try expectMessages(S, "", &.{});
-    try expectMessages(S, "a", &.{.{ .pattern = .{ .pattern = "^$" } }});
+    try expectMessages(S, "a", &.{.{ .pattern = .{ .regex = "^$" } }});
 }
 
 test "pattern $ also matches before a single trailing newline" {
-    const S = String(.{ .regex = .{ .pattern = "^[a-z]+$" } });
+    const S = String(.{ .pattern = .{ .regex = "^[a-z]+$" } });
     try expectMessages(S, "hello\n", &.{});
-    try expectMessages(S, "hello\n\n", &.{.{ .pattern = .{ .pattern = "^[a-z]+$" } }});
+    try expectMessages(S, "hello\n\n", &.{.{ .pattern = .{ .regex = "^[a-z]+$" } }});
 }
 
 test "regex message replaces the default message" {
-    const S = String(.{ .regex = .{ .pattern = "^[A-Z]{2}$", .message = "must be a two-letter country code" } });
+    const S = String(.{ .pattern = .{ .regex = "^[A-Z]{2}$", .message = "must be a two-letter country code" } });
     try expectMessages(S, "BR", &.{});
-    try expectMessages(S, "Brazil", &.{.{ .pattern = .{ .pattern = "^[A-Z]{2}$", .message = "must be a two-letter country code" } }});
+    try expectMessages(S, "Brazil", &.{.{ .pattern = .{ .regex = "^[A-Z]{2}$", .message = "must be a two-letter country code" } }});
 }
 
 test "pattern runs alongside the other checks, in order" {
-    const S = String(.{ .min = 5, .regex = .{ .pattern = "^[a-z]+$" }, .@"test" = noSpaces });
-    try expectMessages(S, "a b", &.{ .{ .min_length = 5 }, .{ .pattern = .{ .pattern = "^[a-z]+$" } }, .{ .custom = "must not contain spaces" } });
+    const S = String(.{ .min = 5, .pattern = .{ .regex = "^[a-z]+$" }, .@"test" = noSpaces });
+    try expectMessages(S, "a b", &.{ .{ .min_length = 5 }, .{ .pattern = .{ .regex = "^[a-z]+$" } }, .{ .custom = "must not contain spaces" } });
     try expectMessages(S, "hello", &.{});
 }
 
@@ -252,8 +221,8 @@ test "one_of with a single option" {
 }
 
 test "one_of runs alongside the other checks, in order" {
-    const S = String(.{ .max = 3, .one_of = &.{ "a", "b" }, .regex = .{ .pattern = "^[a-z]+$" }, .@"test" = noSpaces });
-    try expectMessages(S, "x y Z", &.{ .{ .max_length = 3 }, .{ .one_of = &.{ "a", "b" } }, .{ .pattern = .{ .pattern = "^[a-z]+$" } }, .{ .custom = "must not contain spaces" } });
+    const S = String(.{ .max = 3, .one_of = &.{ "a", "b" }, .pattern = .{ .regex = "^[a-z]+$" }, .@"test" = noSpaces });
+    try expectMessages(S, "x y Z", &.{ .{ .max_length = 3 }, .{ .one_of = &.{ "a", "b" } }, .{ .pattern = .{ .regex = "^[a-z]+$" } }, .{ .custom = "must not contain spaces" } });
     try expectMessages(S, "b", &.{});
 }
 
@@ -277,8 +246,8 @@ test "not_one_of rejects the listed values" {
 }
 
 test "not_one_of runs after one_of and before the pattern" {
-    const S = String(.{ .one_of = &.{ "a", "b" }, .not_one_of = &.{"c"}, .regex = .{ .pattern = "^[ab]$" } });
-    try expectMessages(S, "c", &.{ .{ .one_of = &.{ "a", "b" } }, .{ .not_one_of = &.{"c"} }, .{ .pattern = .{ .pattern = "^[ab]$" } } });
+    const S = String(.{ .one_of = &.{ "a", "b" }, .not_one_of = &.{"c"}, .pattern = .{ .regex = "^[ab]$" } });
+    try expectMessages(S, "c", &.{ .{ .one_of = &.{ "a", "b" } }, .{ .not_one_of = &.{"c"} }, .{ .pattern = .{ .regex = "^[ab]$" } } });
     try expectMessages(S, "a", &.{});
 }
 
@@ -293,8 +262,8 @@ test "fromJson checks not_one_of against the decoded string" {
 }
 
 test "optional: null skips the pattern" {
-    try expectMessages(String(.{ .required = false, .regex = .{ .pattern = "^x$" } }), null, &.{});
-    try expectMessages(String(.{ .regex = .{ .pattern = "^x$" } }), null, &.{.null_value});
+    try expectMessages(String(.{ .required = false, .pattern = .{ .regex = "^x$" } }), null, &.{});
+    try expectMessages(String(.{ .pattern = .{ .regex = "^x$" } }), null, &.{.null_value});
 }
 
 test "not nullable by default: null is reported" {
@@ -321,7 +290,7 @@ test "fromValue uses the given path" {
     const name = user.field("name");
     _ = try String(.{ .min = 5 }).fromValue(arena.allocator(), "abc", &name, &diag);
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
-    try testing.expectEqualStrings("user.name", diag.issues()[0].path);
+    try tst.expectPath("user.name", diag.issues()[0]);
 }
 
 fn expectJson(comptime V: type, json: []const u8, expected: ?[]const u8, messages: []const diagnostics.Code) !void {
@@ -356,22 +325,23 @@ test "fromJson validates the string" {
 }
 
 test "fromJson checks the pattern against the decoded string" {
-    const S = String(.{ .regex = .{ .pattern = "^caf\xc3\xa9$" } });
+    const S = String(.{ .pattern = .{ .regex = "^caf\xc3\xa9$" } });
     try expectJson(S, "\"caf\\u00e9\"", "café", &.{});
-    try expectJson(S, "\"cafe\"", "cafe", &.{.{ .pattern = .{ .pattern = "^caf\xc3\xa9$" } }});
+    try expectJson(S, "\"cafe\"", "cafe", &.{.{ .pattern = .{ .regex = "^caf\xc3\xa9$" } }});
 }
 
 test "validate returns the value" {
-    var result = try String(.{ .min = 2 }).validate(testing.allocator, "Ana");
-    defer result.deinit();
-    try testing.expectEqualStrings("Ana", result.value.?);
+    const result_owned = try validator.validate(String(.{ .min = 2 }), testing.allocator, "Ana");
+    defer result_owned.deinit();
+    const result = result_owned.result;
+    try testing.expectEqualStrings("Ana", result.ok);
 }
 
 test "out of memory does not leak" {
     const S = String(.{ .min = 20, .@"test" = noSpaces });
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var diag = try S.validate(allocator, "a b");
+            var diag = try validator.validate(S, allocator, "a b");
             diag.deinit();
         }
     }.run, .{});

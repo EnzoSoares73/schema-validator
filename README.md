@@ -24,16 +24,17 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var result = try User.parseJson(allocator,
+    const parsed = try User.parseJson(allocator,
         \\{ "username": "Alice", "age": 10, "tags": ["bob", "charles"]}
     );
-    defer result.deinit();
+    defer parsed.deinit();
 
-    if (result.value) |user| {
-        std.debug.print("Username: {s}\n", .{ user.username });
-        std.debug.print("Age: {s}\n", .{ user.age });
-    } else for (result.issues()) |issue| {
-        std.debug.print("{f}\n", .{issue});
+    switch (parsed.result) {
+        .ok => |user| {
+            std.debug.print("Username: {s}\n", .{user.username});
+            std.debug.print("Age: {d}\n", .{user.age});
+        },
+        .invalid => |issues| for (issues) |issue| std.debug.print("{f}\n", .{issue}),
     }
 }
 
@@ -71,14 +72,15 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var result = try User.validate(allocator, .{ .username = "Alice", .age = 18 });
-    defer result.deinit();
+    const parsed = try User.validate(allocator, .{ .username = "Alice", .age = 18 });
+    defer parsed.deinit();
 
-    if (result.value) |user| {
-        std.debug.print("Username: {s}\n", .{user.username});
-        std.debug.print("Age: {s}\n", .{user.age});
-    } else for (result.issues()) |issue| {
-        std.debug.print("{f}\n", .{issue});
+    switch (parsed.result) {
+        .ok => |user| {
+            std.debug.print("Username: {s}\n", .{user.username});
+            std.debug.print("Age: {d}\n", .{user.age});
+        },
+        .invalid => |issues| for (issues) |issue| std.debug.print("{f}\n", .{issue}),
     }
 }
 
@@ -98,26 +100,38 @@ const Search = Schema(.{
 }, .{});
 
 // ?q=zig&page=2&tags=a&tags=b
-var result = try Search.parseFields(allocator, fields);
-defer result.deinit();
+const parsed = try Search.parseFields(allocator, fields);
+defer parsed.deinit();
 ```
 
 Fields can only be `String`, `Number`, `Boolean`, an `Array` of those, or a custom validator
   with `fromText`. A nested `Schema` or `Ref` field does not compile.
 
+## Validating other values
+
+A `Schema` has these functions as methods (`User.parseJson`). For any other validator, call the
+free functions in `sv` with the validator as the first argument:
+
+```zig
+const parsed = try sv.parseJson(sv.Array(sv.Number(u8, .{}), .{ .max = 3 }), allocator, "[1, 2]");
+defer parsed.deinit();
+```
+
 ## Using your own arena
 
-`validate`, `parseJson` and `parseFields` each create an arena that the `Result` owns. Their
-`*Leaky` variants (`validateLeaky`, `parseJsonLeaky`, `parseFieldsLeaky`) allocate everything in
-the arena you pass and return a `LeakyResult` with no `deinit`. The value and issues live until
+`validate`, `parseJson` and `parseFields` each create an arena that the returned `Owned` keeps.
+Their `*Leaky` variants (`validateLeaky`, `parseJsonLeaky`, `parseFieldsLeaky`) allocate
+everything in the arena you pass and return the `Result` directly. The value and issues live until
 you free that arena:
 
 ```zig
 var arena: std.heap.ArenaAllocator = .init(allocator);
 defer arena.deinit();
 
-const result = try User.parseJsonLeaky(arena.allocator(), body);
-if (result.value) |user| { ... } else for (result.issues()) |issue| { ... }
+switch (try User.parseJsonLeaky(arena.allocator(), body)) {
+    .ok => |user| { ... },
+    .invalid => |issues| for (issues) |issue| { ... },
+}
 ```
 
 ## Writing JSON
@@ -140,7 +154,8 @@ defer allocator.free(json);
 
 * Fields are written in declaration order, and null fields as `null`. Pass
   `.{ .emit_null_optional_fields = false }` to leave them out.
-* `stringify(value, options, writer)` writes to a `*std.Io.Writer`; every validator has both.
+* `stringify(value, options, writer)` writes to a `*std.Io.Writer`. For a validator other than
+  `Schema`, use `sv.stringify(V, ...)` and `sv.stringifyAlloc(V, ...)`.
 * A custom validator can declare `writeJson(value: Type, jw: *std.json.Stringify)` to choose its
   JSON. Without one, its value is written as `std.json.Stringify` would write it.
 
@@ -177,11 +192,12 @@ Fields that are not `required` become optionals in the output type. Unknown JSON
 
 ### Custom checks
 
-`test` takes a function that returns `null` when the value is valid, or an error message:
+`test` takes a function that returns `null` when the value is valid, or the `Code` to report.
+Use `.custom` for your own message, or any built-in code so translators handle it like the rest:
 
 ```zig
-fn noSpaces(value: []const u8) ?[]const u8 {
-    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else "must not contain spaces";
+fn noSpaces(value: []const u8) ?sv.Code {
+    return if (std.mem.indexOfScalar(u8, value, ' ') == null) null else .{ .custom = "must not contain spaces" };
 }
 
 const usernameValidator = String(.{ .@"test" = noSpaces }),
@@ -201,7 +217,7 @@ const usernameValidator = String(.{ .not_one_of = &.{ "root", "admin" } }),
 Patterns are compiled at comptime with [mvzr](https://github.com/mnemnion/mvzr):
 
 ```zig
-const zipValidator = String(.{ .regex = .{ .pattern = "^[0-9]{5}$", .message = "must be a 5-digit zip" } }),
+const zipValidator = String(.{ .pattern = .{ .regex = "^[0-9]{5}$", .message = "must be a 5-digit zip" } }),
 ```
 
 ### Recursive schemas
@@ -230,34 +246,36 @@ result with `{f}`:
 ```zig
 const Portuguese = struct {
     pub fn writeIssue(_: Portuguese, issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        const field = if (issue.path.len == 0) "o valor" else issue.path;
+        const field = issue.path("o valor");
         switch (issue.code) {
-            .required => try w.print("{s} é obrigatório", .{field}),
-            .null_value => try w.print("{s} não pode ser nulo", .{field}),
-            .min_length => |n| try w.print("{s} deve ter pelo menos {d} caractere(s)", .{ field, n }),
-            .max_length => |n| try w.print("{s} deve ter no máximo {d} caractere(s)", .{ field, n }),
-            .min => |b| try w.print("{s} deve ser no mínimo {f}", .{ field, b }),
-            .max => |b| try w.print("{s} deve ser no máximo {f}", .{ field, b }),
-            .custom => |message| try w.print("{s}: {s}", .{ field, message }),
+            .required => try w.print("{f} é obrigatório", .{field}),
+            .null_value => try w.print("{f} não pode ser nulo", .{field}),
+            .min_length => |n| try w.print("{f} deve ter pelo menos {d} caractere(s)", .{ field, n }),
+            .max_length => |n| try w.print("{f} deve ter no máximo {d} caractere(s)", .{ field, n }),
+            .min => |b| try w.print("{f} deve ser no mínimo {f}", .{ field, b }),
+            .max => |b| try w.print("{f} deve ser no máximo {f}", .{ field, b }),
+            .custom => |message| try w.print("{f}: {s}", .{ field, message }),
             else => try sv.English.writeIssue(.{}, issue, w),
         }
     }
 };
 
-for (result.issues()) |issue| {
+for (parsed.result.issues()) |issue| {
     std.debug.print("{f}\n", .{issue.formatWith(Portuguese{})});
 }
 ```
 
 The payload holds the limit that failed, such as the `3` in `.{ .min_length = 3 }`. A translator can
 hold state, such as a loaded message catalog, and you can pass it by pointer
-(`issue.formatWith(&catalog)`). `{f}` on a plain issue uses `sv.English`.
+(`issue.formatWith(&catalog)`). `{f}` on a plain issue uses the [global messages](#global-messages),
+which are `sv.English` unless you change them.
 
 The `else` branch falls back to English for codes you have not translated. If you leave it out, the
 compiler tells you when a new version of this library adds a code you have not handled.
 
-`issue.path` is the whole path as text, such as `addresses[1].street`. To relabel fields or write
-the path your own way, use `issue.segments`. Each one is a `sv.Path.Segment`, either `.{ .field = name }` or
+`issue.path(root_label)` formats the whole path with `{f}`, such as `addresses[1].street`, and
+prints `root_label` for the root value. To relabel fields or write the path your own way, use
+`issue.segments`. Each one is a `sv.Path.Segment`, either `.{ .field = name }` or
 `.{ .index = i }`:
 
 ```zig
@@ -285,103 +303,166 @@ Each validator reports these codes:
 | `Array` | `not_array`, `min_items`, `max_items` |
 | `Ref` | `too_deep` |
 
-`custom` holds the message returned by a `test` function, and `pattern.message` holds the regex
+`custom` holds a message returned by a `test` function, and `pattern.message` holds the pattern
 config's `message`. Both are written by you, so translate them where you write them.
 `out_of_range` means the value does not fit in the number type; its payload has the type's `min`
 and `max`. `Bound` is `.{ .int = ... }` or `.{ .float = ... }` and formats with `{f}`.
 
+### Global messages
+
+To change what `{f}` prints for every issue, declare `schema_validator_options` in your root
+source file, the same way you declare `std_options`:
+
+```zig
+pub const schema_validator_options: sv.Options = .{ .writeIssue = writeIssue };
+
+fn writeIssue(issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try Portuguese.writeIssue(.{}, issue, w);
+}
+```
+
+`writeIssue` has no translator value to carry state, so keep the language in a variable it can
+read. A `threadlocal` lets each thread, such as one per request, print in its own language:
+
+```zig
+threadlocal var language: enum { en, pt } = .en;
+
+fn writeIssue(issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    switch (language) {
+        .en => try sv.English.writeIssue(.{}, issue, w),
+        .pt => try Portuguese.writeIssue(.{}, issue, w),
+    }
+}
+
+language = .pt;
+std.debug.print("{f}\n", .{issue}); // age deve ser no mínimo 18
+```
+
+`issue.formatWith` still uses the translator you pass, and `sv.English` is always available as a
+fallback. Under `zig test` the root file is the test runner, so these options are not applied there,
+just like `std_options`.
+
 ### With localizig
 
-[localizig](https://github.com/EnzoSoares73/localizig) generates typed translation tables from
-Zig files, so you can keep issue messages next to the rest of your app's translations.
+[localizig](https://github.com/EnzoSoares73/localizig) generates typed translations from Zig
+files, with placeholders and plural forms, so you can keep issue messages next to the rest of your
+app's translations.
 
 ```sh
 zig fetch --save git+https://github.com/EnzoSoares73/localizig
 ```
 
-In `build.zig`, import the module and register the `maketranslations` step:
+In `build.zig`, import the generated translations module:
 
 ```zig
 const localizig = @import("localizig");
 
-const localizig_dep = b.dependency("localizig", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("localizig", localizig_dep.module("localizig"));
-
-_ = localizig.addMakeTranslations(b, .{});
+exe.root_module.addImport("i18n", localizig.addTranslations(b, .{}));
 ```
 
-Add one file per language in `localization/`, with a key for each code you want to translate:
+Add one file per language in `localization/`, with a key for each code you want to translate.
+`{field}` is the path, and the payload goes in `{count}` for lengths and item counts or `{limit}`
+for numbers. A struct literal holds the plural forms, chosen from `count`:
 
 ```zig
 // localization/pt-BR.zig
 pub const issue = struct {
     pub const root = "o valor";
-    pub const required = "é obrigatório";
-    pub const null_value = "não pode ser nulo";
-    pub const min_length = "deve ter pelo menos {d} caractere(s)";
-    pub const max_length = "deve ter no máximo {d} caractere(s)";
+    pub const required = "{field} é obrigatório";
+    pub const null_value = "{field} não pode ser nulo";
+    pub const min_length = .{
+        .one = "{field} deve ter pelo menos {count} caractere",
+        .many = "{field} deve ter pelo menos {count} de caracteres",
+        .other = "{field} deve ter pelo menos {count} caracteres",
+    };
+    pub const min = "{field} deve ser no mínimo {limit}";
 };
 ```
 
-Run `zig build maketranslations` to generate `src/translations.zig`. localizig does not fill in
-placeholders, so write a translator that looks up the message and replaces `{d}` with the payload:
+Write a translator that passes each code's payload to its key. `fmt` needs the key at compile
+time, so every code gets its own branch:
 
 ```zig
-const translations = @import("translations.zig");
+const i18n = @import("i18n");
 
 const LocalizedIssues = struct {
-    l: *const translations.Translator,
-    language: translations.Language,
+    l: i18n.Translator,
 
     pub fn writeIssue(self: LocalizedIssues, issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        const key: translations.Key, const n: ?usize = switch (issue.code) {
-            .required => .{ .@"issue.required", null },
-            .null_value => .{ .@"issue.null_value", null },
-            .min_length => |n| .{ .@"issue.min_length", n },
-            .max_length => |n| .{ .@"issue.max_length", n },
-            else => return sv.English.writeIssue(.{}, issue, w),
-        };
-        const message = self.l.t(key, .{ .language = self.language });
+        const field = issue.path(self.l.get(.@"issue.root") orelse "value");
+        switch (issue.code) {
+            .required => try self.write(.@"issue.required", .{ .field = field }, issue, w),
+            .null_value => try self.write(.@"issue.null_value", .{ .field = field }, issue, w),
+            .min_length => |n| try self.write(.@"issue.min_length", .{ .field = field, .count = n }, issue, w),
+            .min => |b| try self.write(.@"issue.min", .{ .field = field, .limit = b }, issue, w),
+            else => try sv.English.writeIssue(.{}, issue, w),
+        }
+    }
 
-        const field = if (issue.path.len == 0) self.l.t(.@"issue.root", .{ .language = self.language }) else issue.path;
-        try w.print("{s} ", .{field});
-        if (n) |value| if (std.mem.indexOf(u8, message, "{d}")) |i| {
-            return w.print("{s}{d}{s}", .{ message[0..i], value, message[i + 3 ..] });
-        };
-        try w.writeAll(message);
+    fn write(self: LocalizedIssues, comptime key: i18n.Key, args: anytype, issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.l.message(key) == null) return sv.English.writeIssue(.{}, issue, w);
+        try self.l.fmt(key, args).format(w);
     }
 };
 
-var l = translations.Translator.initStatic(allocator, .en, &translations.table);
-defer l.deinit();
-
-for (result.issues()) |issue| {
-    std.debug.print("{f}\n", .{issue.formatWith(LocalizedIssues{ .l = &l, .language = .@"pt-BR" })});
+for (parsed.result.issues()) |issue| {
+    std.debug.print("{f}\n", .{issue.formatWith(LocalizedIssues{ .l = .{ .language = .@"pt-BR" } })});
 }
 ```
 
-A key left as `null` in a language prints the key name, such as `issue.min_length`. Run
-`zig build maketranslations -- --check` in CI to catch missing translations.
+A key left as `null` in a language falls back to `sv.English`, so `en.zig` does not need to repeat
+the English messages. `zig build maketranslations` adds missing keys as `null`, and
+`zig build maketranslations -- --check` catches them in CI.
+
+The translator is just a language, so to use it for every issue, keep the language in a
+`threadlocal` and forward to it from [`schema_validator_options`](#global-messages).
+`parseLanguage` picks the language from a locale or an `Accept-Language` value:
+
+```zig
+threadlocal var language: i18n.Language = .en;
+
+pub const schema_validator_options: sv.Options = .{ .writeIssue = writeIssue };
+
+fn writeIssue(issue: sv.Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try LocalizedIssues.writeIssue(.{ .l = .{ .language = language } }, issue, w);
+}
+
+language = i18n.Translator.parseLanguage("pt_BR.UTF-8") orelse .en;
+std.debug.print("{f}\n", .{issue}); // username deve ter pelo menos 10 caracteres
+```
 
 ## API
 
 - `Schema.parseJson(allocator, json)` parses and validates a JSON string.
 - `Schema.validate(allocator, value)` validates a Zig value such as an anonymous struct literal.
+- `Schema.parseFields(allocator, fields)` validates name/value string pairs.
 - `Schema.stringify(value, options, writer)` and `Schema.stringifyAlloc(allocator, value, options)`
   write a value as JSON (see [Writing JSON](#writing-json)).
+- `sv.validate(V, ...)`, `sv.parseJson(V, ...)`, `sv.stringify(V, ...)` and the rest do the same
+  for any validator `V`.
 - `Schema.Type` is the output struct type.
+- `schema_validator_options: sv.Options` in your root file sets the global `writeIssue` (see
+  [Global messages](#global-messages)).
 - `Array(...).ItemValidator` is the validator of the array's items.
 
-Both functions return `Result(S.Type)`:
+`validate`, `parseJson` and `parseFields` return `Owned(T)`, with `deinit()` and a `result` field.
+The `*Leaky` variants return the `Result(T)` alone. `Result(T)` is a union:
 
-- `value: ?S.Type` is set only when validation succeeds
-- `isValid()`
-- `issues()` returns a `[]const Issue`, where each issue has a `path`, its `segments` and a `code`. `code` is a
-  `Code` union, such as `.required` or `.{ .min_length = 3 }`. Format an issue with `{f}` for the
-  default English message, such as `age must be at least 18`
-- `deinit()` frees everything, including `value`
+- `.ok` holds the value
+- `.invalid` holds a `[]const Issue`. Each issue has `segments`, `path(root_label)` and a `code`.
+  `code` is a `Code` union, such as `.required` or `.{ .min_length = 3 }`. Format an issue with
+  `{f}` for the default English message, such as `age must be at least 18`
+- `value()` returns the value or `null`, and `issues()` returns the issues or an empty slice
 
 Malformed JSON is reported as an issue and does not return an error. The only error is `error.OutOfMemory`.
+
+### Custom validators
+
+A validator is any type with a `Type` declaration and a
+`fromValue(arena, input, path: *const sv.extend.Path, diag: *sv.extend.Diagnostics) sv.extend.Error!?Type`
+function. Add `fromJson`, `fromText` or `writeJson` to support JSON, query fields or custom JSON
+output, and `required` or `nullable` declarations to change the defaults. Report problems with
+`diag.add(path, code)`.
 
 ## Development
 

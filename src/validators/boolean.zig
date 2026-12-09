@@ -1,8 +1,6 @@
 const std = @import("std");
 const diagnostics = @import("../diagnostics.zig");
 const validator = @import("../validator.zig");
-const Result = @import("../result.zig").Result;
-const LeakyResult = @import("../result.zig").LeakyResult;
 const Diagnostics = diagnostics.Diagnostics;
 const Path = diagnostics.Path;
 const Error = diagnostics.Error;
@@ -11,39 +9,14 @@ pub const BooleanConfig = struct {
     required: bool = true,
     nullable: bool = false,
     equals: ?bool = null,
-    @"test": ?*const fn (value: bool) ?[]const u8 = null,
+    @"test": ?*const fn (value: bool) ?diagnostics.Code = null,
 };
 
 pub fn Boolean(comptime config: BooleanConfig) type {
     return struct {
-        const Self = @This();
         pub const Type = bool;
         pub const required = config.required;
         pub const nullable = config.nullable;
-
-        pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
-            return validator.validate(Self, allocator, input);
-        }
-
-        pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
-            return validator.parseJson(Self, allocator, input);
-        }
-
-        pub fn validateLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
-            return validator.validateLeaky(Self, arena, input);
-        }
-
-        pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
-            return validator.parseJsonLeaky(Self, arena, input);
-        }
-
-        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
-            return validator.stringify(Self, value, options, writer);
-        }
-
-        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
-            return validator.stringifyAlloc(Self, allocator, value, options);
-        }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             _ = arena;
@@ -78,34 +51,37 @@ pub fn Boolean(comptime config: BooleanConfig) type {
 
         fn check(value: bool, path: *const Path, diag: *Diagnostics) Error!void {
             if (config.equals) |e| if (value != e) try diag.add(path, .{ .equals = e });
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, .{ .custom = message });
+            if (config.@"test") |t| if (t(value)) |code| try diag.add(path, code);
         }
     };
 }
 
 const testing = std.testing;
+const tst = @import("../testing.zig");
 
 fn expectMessages(comptime V: type, value: ?bool, expected: []const diagnostics.Code) !void {
-    var result = try V.validate(testing.allocator, value);
-    defer result.deinit();
+    const result_owned = try validator.validate(V, testing.allocator, value);
+    defer result_owned.deinit();
+    const result = result_owned.result;
     try testing.expectEqual(expected.len, result.issues().len);
     for (expected, result.issues()) |message, issue| {
-        try testing.expectEqualStrings("", issue.path);
+        try tst.expectPath("", issue);
         try testing.expectEqualDeep(message, issue.code);
     }
-    if (expected.len == 0) try testing.expectEqual(value, result.value);
+    if (expected.len == 0) try testing.expectEqual(value, tst.valueOf(result));
 }
 
 fn expectJson(comptime V: type, json: []const u8, expected: ?bool, messages: []const diagnostics.Code) !void {
-    var result = try V.parseJson(testing.allocator, json);
-    defer result.deinit();
-    try testing.expectEqual(expected, result.value);
+    const result_owned = try validator.parseJson(V, testing.allocator, json);
+    defer result_owned.deinit();
+    const result = result_owned.result;
+    try testing.expectEqual(expected, tst.valueOf(result));
     try testing.expectEqual(messages.len, result.issues().len);
     for (messages, result.issues()) |message, issue| try testing.expectEqualDeep(message, issue.code);
 }
 
-fn alwaysFails(_: bool) ?[]const u8 {
-    return "custom failure";
+fn alwaysFails(_: bool) ?diagnostics.Code {
+    return .{ .custom = "custom failure" };
 }
 
 test "Type is bool" {
@@ -144,7 +120,7 @@ test "fromValue uses the given path" {
     const user = Path.root.field("user");
     const terms = user.field("terms");
     try testing.expectEqual(@as(?bool, false), try Boolean(.{ .equals = true }).fromValue(arena.allocator(), false, &terms, &diag));
-    try testing.expectEqualStrings("user.terms", diag.issues()[0].path);
+    try tst.expectPath("user.terms", diag.issues()[0]);
 }
 
 test "parseJson takes booleans" {
@@ -168,7 +144,7 @@ test "parseJson null depends on nullable" {
 test "out of memory does not leak" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var result = try Boolean(.{ .equals = true, .@"test" = alwaysFails }).parseJson(allocator, "false");
+            var result = try validator.parseJson(Boolean(.{ .equals = true, .@"test" = alwaysFails }), allocator, "false");
             result.deinit();
         }
     }.run, .{});

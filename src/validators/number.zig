@@ -2,8 +2,6 @@ const std = @import("std");
 const fmt = std.fmt.comptimePrint;
 const diagnostics = @import("../diagnostics.zig");
 const validator = @import("../validator.zig");
-const Result = @import("../result.zig").Result;
-const LeakyResult = @import("../result.zig").LeakyResult;
 const Diagnostics = diagnostics.Diagnostics;
 const Path = diagnostics.Path;
 const Error = diagnostics.Error;
@@ -19,7 +17,7 @@ pub fn NumberConfig(comptime T: type) type {
         nullable: bool = false,
         min: ?Limit = null,
         max: ?Limit = null,
-        @"test": ?*const fn (value: T) ?[]const u8 = null,
+        @"test": ?*const fn (value: T) ?diagnostics.Code = null,
     };
 }
 
@@ -29,15 +27,6 @@ fn typeBounds(comptime T: type) ?struct { lo: comptime_float, hi: comptime_float
         .float => .{ .lo = -std.math.floatMax(T), .hi = std.math.floatMax(T) },
         else => null,
     };
-}
-
-fn fmtNum(comptime F: ?type, comptime x: anytype) []const u8 {
-    @setEvalBranchQuota(100_000);
-    const Float = F orelse return std.fmt.comptimePrint("{d}", .{x});
-    const a = @abs(@as(f128, x));
-    if (a != 0 and (a < 1e-4 or a >= 1e9))
-        return std.fmt.comptimePrint("{e}", .{@as(Float, x)});
-    return std.fmt.comptimePrint("{d}", .{@as(f128, x)});
 }
 
 fn bound(comptime T: type, comptime x: anytype) diagnostics.Bound {
@@ -139,22 +128,17 @@ fn fromNumber(comptime T: type, input: anytype) ConvertError!T {
 }
 
 pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
-    const F = switch (@typeInfo(T)) {
-        .float, .comptime_float => f128,
-        else => null,
-    };
-    const B = if (@typeInfo(T) == .float) T else F;
-
     if (@typeInfo(T) == .int and (@typeInfo(T).int.bits > 128 or (@typeInfo(T).int.bits == 128 and @typeInfo(T).int.signedness == .unsigned)))
         @compileError("Number supports integers that fit in i128, got " ++ @typeName(T));
+    @setEvalBranchQuota(100_000);
     if (typeBounds(T)) |b| {
         if (config.min) |min| if (min < b.lo)
-            @compileError(fmt("min ({s}) is below {s}'s minimum ({s})", .{ fmtNum(F, min), @typeName(T), fmtNum(B, b.lo) }));
+            @compileError(fmt("min ({f}) is below {s}'s minimum ({f})", .{ bound(T, min), @typeName(T), bound(T, b.lo) }));
         if (config.max) |max| if (max > b.hi)
-            @compileError(fmt("max ({s}) is above {s}'s maximum ({s})", .{ fmtNum(F, max), @typeName(T), fmtNum(B, b.hi) }));
+            @compileError(fmt("max ({f}) is above {s}'s maximum ({f})", .{ bound(T, max), @typeName(T), bound(T, b.hi) }));
     }
     if (config.min != null and config.max != null and config.min.? > config.max.?)
-        @compileError(fmt("min ({s}) is greater than max ({s})", .{ fmtNum(F, config.min.?), fmtNum(F, config.max.?) }));
+        @compileError(fmt("min ({f}) is greater than max ({f})", .{ bound(T, config.min.?), bound(T, config.max.?) }));
 
     const range: diagnostics.Range = switch (@typeInfo(T)) {
         .int => .{ .min = .{ .int = std.math.minInt(T) }, .max = .{ .int = std.math.maxInt(T) } },
@@ -166,34 +150,9 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
     const max: ?T = if (config.max) |m| m else null;
 
     return struct {
-        const Self = @This();
         pub const Type = T;
         pub const required = config.required;
         pub const nullable = config.nullable;
-
-        pub fn validate(allocator: std.mem.Allocator, input: anytype) Error!Result(Type) {
-            return validator.validate(Self, allocator, input);
-        }
-
-        pub fn parseJson(allocator: std.mem.Allocator, input: []const u8) Error!Result(Type) {
-            return validator.parseJson(Self, allocator, input);
-        }
-
-        pub fn validateLeaky(arena: std.mem.Allocator, input: anytype) Error!LeakyResult(Type) {
-            return validator.validateLeaky(Self, arena, input);
-        }
-
-        pub fn parseJsonLeaky(arena: std.mem.Allocator, input: []const u8) Error!LeakyResult(Type) {
-            return validator.parseJsonLeaky(Self, arena, input);
-        }
-
-        pub fn stringify(value: Type, options: std.json.Stringify.Options, writer: *std.Io.Writer) std.json.Stringify.Error!void {
-            return validator.stringify(Self, value, options, writer);
-        }
-
-        pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Type, options: std.json.Stringify.Options) error{OutOfMemory}![]u8 {
-            return validator.stringifyAlloc(Self, allocator, value, options);
-        }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             _ = arena;
@@ -208,7 +167,7 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
         fn check(value: T, path: *const Path, diag: *Diagnostics) Error!void {
             if (min) |m| if (value < m) try diag.add(path, .{ .min = bound(T, config.min.?) });
             if (max) |m| if (value > m) try diag.add(path, .{ .max = bound(T, config.max.?) });
-            if (config.@"test") |t| if (t(value)) |message| try diag.add(path, .{ .custom = message });
+            if (config.@"test") |t| if (t(value)) |code| try diag.add(path, code);
         }
 
         pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?T {
@@ -236,13 +195,15 @@ pub fn Number(comptime T: type, comptime config: NumberConfig(T)) type {
 }
 
 const testing = std.testing;
+const tst = @import("../testing.zig");
 
 fn expectMessages(comptime V: type, value: ?V.Type, expected: []const diagnostics.Code) !void {
-    var diag = try V.validate(testing.allocator, value);
-    defer diag.deinit();
+    const diag_owned = try validator.validate(V, testing.allocator, value);
+    defer diag_owned.deinit();
+    const diag = diag_owned.result;
     try testing.expectEqual(expected.len, diag.issues().len);
     for (expected, diag.issues()) |message, issue| {
-        try testing.expectEqualStrings("", issue.path);
+        try tst.expectPath("", issue);
         try testing.expectEqualDeep(message, issue.code);
     }
 }
@@ -251,8 +212,8 @@ fn floatRange(comptime T: type) diagnostics.Code {
     return .{ .out_of_range = .{ .min = .{ .float = -std.math.floatMax(T) }, .max = .{ .float = std.math.floatMax(T) } } };
 }
 
-fn even(value: u8) ?[]const u8 {
-    return if (value % 2 == 0) null else "must be even";
+fn even(value: u8) ?diagnostics.Code {
+    return if (value % 2 == 0) null else .{ .custom = "must be even" };
 }
 
 test "no config accepts anything" {
@@ -322,33 +283,37 @@ test "fromValue uses the given path" {
     const age = user.field("age");
     try testing.expectEqual(@as(?u8, 1), try Number(u8, .{ .min = 5 }).fromValue(arena.allocator(), 1, &age, &diag));
     try testing.expectEqual(@as(usize, 1), diag.issues().len);
-    try testing.expectEqualStrings("user.age", diag.issues()[0].path);
+    try tst.expectPath("user.age", diag.issues()[0]);
 }
 
 test "validate returns the value" {
     const N = Number(u8, .{ .min = 5 });
-    var ok = try N.validate(testing.allocator, 7);
-    defer ok.deinit();
-    try testing.expectEqual(@as(?u8, 7), ok.value);
-    var bad = try N.validate(testing.allocator, 3);
-    defer bad.deinit();
-    try testing.expectEqual(@as(?u8, null), bad.value);
+    const ok_owned = try validator.validate(N, testing.allocator, 7);
+    defer ok_owned.deinit();
+    const ok = ok_owned.result;
+    try testing.expectEqual(@as(?u8, 7), tst.valueOf(ok));
+    const bad_owned = try validator.validate(N, testing.allocator, 3);
+    defer bad_owned.deinit();
+    const bad = bad_owned.result;
+    try testing.expectEqual(@as(?u8, null), tst.valueOf(bad));
 }
 
 test "validate accepts any input that coerces to the type" {
-    var result = try Number(u16, .{}).validate(testing.allocator, @as(u8, 200));
-    defer result.deinit();
-    try testing.expectEqual(@as(?u16, 200), result.value);
+    const result_owned = try validator.validate(Number(u16, .{}), testing.allocator, @as(u8, 200));
+    defer result_owned.deinit();
+    const result = result_owned.result;
+    try testing.expectEqual(@as(?u16, 200), tst.valueOf(result));
 }
 
 fn expectFromValue(comptime T: type, input: anytype, expected: ?T, code: ?diagnostics.Code) !void {
-    var result = try Number(T, .{}).validate(testing.allocator, input);
-    defer result.deinit();
-    try testing.expectEqual(expected, result.value);
+    const result_owned = try validator.validate(Number(T, .{}), testing.allocator, input);
+    defer result_owned.deinit();
+    const result = result_owned.result;
+    try testing.expectEqual(expected, tst.valueOf(result));
     if (code) |m| {
         try testing.expectEqual(@as(usize, 1), result.issues().len);
         try testing.expectEqualDeep(m, result.issues()[0].code);
-    } else try testing.expect(result.isValid());
+    } else try testing.expect(result == .ok);
 }
 
 test "validate converts numbers with the same rules as JSON" {
@@ -371,20 +336,23 @@ test "validate converts numbers with the same rules as JSON" {
 
 test "parseJson on a bare number" {
     const N = Number(u8, .{ .max = 10 });
-    var ok = try N.parseJson(testing.allocator, "7");
-    defer ok.deinit();
-    try testing.expectEqual(@as(?u8, 7), ok.value);
-    var bad = try N.parseJson(testing.allocator, "11");
-    defer bad.deinit();
-    try testing.expectEqual(@as(?u8, null), bad.value);
+    const ok_owned = try validator.parseJson(N, testing.allocator, "7");
+    defer ok_owned.deinit();
+    const ok = ok_owned.result;
+    try testing.expectEqual(@as(?u8, 7), tst.valueOf(ok));
+    const bad_owned = try validator.parseJson(N, testing.allocator, "11");
+    defer bad_owned.deinit();
+    const bad = bad_owned.result;
+    try testing.expectEqual(@as(?u8, null), tst.valueOf(bad));
     try testing.expectEqualDeep(@as(diagnostics.Code, .{ .max = .{ .int = 10 } }), bad.issues()[0].code);
 }
 
 test "optional at the root: null is valid with no value" {
-    var result = try Number(u8, .{ .required = false }).validate(testing.allocator, null);
-    defer result.deinit();
-    try testing.expect(result.isValid());
-    try testing.expectEqual(@as(?u8, null), result.value);
+    const result_owned = try validator.validate(Number(u8, .{ .required = false }), testing.allocator, null);
+    defer result_owned.deinit();
+    const result = result_owned.result;
+    try testing.expect(result == .ok);
+    try testing.expectEqual(@as(?u8, null), tst.valueOf(result));
 }
 
 test "Type is the number type" {
@@ -405,14 +373,15 @@ test "typeBounds" {
     try testing.expect(typeBounds(comptime_int) == null);
 }
 
-test "fmtNum" {
-    try testing.expectEqualStrings("-128", comptime fmtNum(null, -128));
-    try testing.expectEqualStrings("0", comptime fmtNum(f128, 0.0));
-    try testing.expectEqualStrings("0.5", comptime fmtNum(f128, 0.5));
-    try testing.expectEqualStrings("65504", comptime fmtNum(f16, 65504.0));
-    try testing.expectEqualStrings("1e40", comptime fmtNum(f128, 1e40));
-    try testing.expectEqualStrings("1e-5", comptime fmtNum(f128, 1e-5));
-    try testing.expectEqualStrings("3.4028235e38", comptime fmtNum(f32, std.math.floatMax(f32)));
+test "bounds format at comptime for compile errors" {
+    @setEvalBranchQuota(100_000);
+    try testing.expectEqualStrings("-128", comptime fmt("{f}", .{bound(i8, -128)}));
+    try testing.expectEqualStrings("0", comptime fmt("{f}", .{bound(f32, 0.0)}));
+    try testing.expectEqualStrings("0.5", comptime fmt("{f}", .{bound(f32, 0.5)}));
+    try testing.expectEqualStrings("65504", comptime fmt("{f}", .{bound(f16, 65504.0)}));
+    try testing.expectEqualStrings("1e40", comptime fmt("{f}", .{bound(f64, 1e40)}));
+    try testing.expectEqualStrings("1e-5", comptime fmt("{f}", .{bound(f64, 1e-5)}));
+    try testing.expectEqualStrings("3.4028235e38", comptime fmt("{f}", .{bound(f32, std.math.floatMax(f32))}));
 }
 
 fn expectJson(comptime V: type, json: []const u8, expected: ?V.Type, messages: []const diagnostics.Code) !void {
@@ -474,18 +443,20 @@ test "fromJson reports non-numbers" {
 test "nullable" {
     try expectMessages(Number(u8, .{ .nullable = true, .min = 10 }), null, &.{});
     try expectMessages(Number(u8, .{ .nullable = true, .min = 10 }), 3, &.{.{ .min = .{ .int = 10 } }});
-    try testing.expectEqual(?u8, @import("../validator.zig").SlotType(Number(u8, .{ .nullable = true }), "x"));
-    try testing.expectEqual(u8, @import("../validator.zig").SlotType(Number(u8, .{}), "x"));
+    try testing.expectEqual(?u8, @import("../validator.zig").SlotType(Number(u8, .{ .nullable = true })));
+    try testing.expectEqual(u8, @import("../validator.zig").SlotType(Number(u8, .{})));
 }
 
 test "parseJson on a bare null" {
-    var rejected = try Number(u8, .{}).parseJson(testing.allocator, "null");
-    defer rejected.deinit();
+    const rejected_owned = try validator.parseJson(Number(u8, .{}), testing.allocator, "null");
+    defer rejected_owned.deinit();
+    const rejected = rejected_owned.result;
     try testing.expectEqualDeep(@as(diagnostics.Code, .null_value), rejected.issues()[0].code);
-    var accepted = try Number(u8, .{ .nullable = true }).parseJson(testing.allocator, "null");
-    defer accepted.deinit();
-    try testing.expect(accepted.isValid());
-    try testing.expectEqual(@as(?u8, null), accepted.value);
+    const accepted_owned = try validator.parseJson(Number(u8, .{ .nullable = true }), testing.allocator, "null");
+    defer accepted_owned.deinit();
+    const accepted = accepted_owned.result;
+    try testing.expect(accepted == .ok);
+    try testing.expectEqual(@as(?u8, null), tst.valueOf(accepted));
 }
 
 test "fromJson validates the converted value" {
@@ -498,7 +469,7 @@ test "fromJson validates the converted value" {
 test "out of memory does not leak" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var diag = try Number(u8, .{ .min = 10, .@"test" = even }).validate(allocator, 3);
+            var diag = try validator.validate(Number(u8, .{ .min = 10, .@"test" = even }), allocator, 3);
             diag.deinit();
         }
     }.run, .{});

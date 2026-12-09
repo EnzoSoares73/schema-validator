@@ -1,42 +1,34 @@
 const std = @import("std");
-const diagnostics = @import("diagnostics.zig");
-const Diagnostics = diagnostics.Diagnostics;
-const Issue = diagnostics.Issue;
+const Issue = @import("diagnostics.zig").Issue;
 
 pub fn Result(comptime T: type) type {
-    return struct {
-        arena: *std.heap.ArenaAllocator,
-        value: ?T,
-        diagnostics: Diagnostics,
+    return union(enum) {
+        ok: T,
+        invalid: []const Issue,
 
-        pub fn deinit(self: *@This()) void {
-            const allocator = self.arena.child_allocator;
-            self.arena.deinit();
-            allocator.destroy(self.arena);
+        pub fn value(self: @This()) ?T {
+            return switch (self) {
+                .ok => |v| v,
+                .invalid => null,
+            };
         }
 
-        pub fn isValid(self: *const @This()) bool {
-            return self.diagnostics.isValid();
-        }
-
-        pub fn issues(self: *const @This()) []const Issue {
-            return self.diagnostics.issues();
+        pub fn issues(self: @This()) []const Issue {
+            return switch (self) {
+                .ok => &.{},
+                .invalid => |i| i,
+            };
         }
     };
 }
 
-/// Everything lives in the caller's arena, so there is no `deinit`.
-pub fn LeakyResult(comptime T: type) type {
+pub fn Owned(comptime T: type) type {
     return struct {
-        value: ?T,
-        diagnostics: Diagnostics,
+        arena: std.heap.ArenaAllocator,
+        result: Result(T),
 
-        pub fn isValid(self: *const @This()) bool {
-            return self.diagnostics.isValid();
-        }
-
-        pub fn issues(self: *const @This()) []const Issue {
-            return self.diagnostics.issues();
+        pub fn deinit(self: @This()) void {
+            self.arena.deinit();
         }
     };
 }
