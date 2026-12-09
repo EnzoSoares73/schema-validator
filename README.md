@@ -33,18 +33,18 @@ pub fn main() !void {
         std.debug.print("Username: {s}\n", .{ user.username });
         std.debug.print("Age: {s}\n", .{ user.age });
     } else for (result.issues()) |issue| {
-        std.debug.print("{s}: {f}\n", .{ issue.path, issue.code });
+        std.debug.print("{f}\n", .{issue});
     }
 }
 
 ```
 
 ```
-username: must be at least 10 characters
-age: must be at least 18
-tags: must have at most 1 item
-tags[0]: must be at most 2 characters
-tags[1]: must be at most 2 characters
+username must be at least 10 characters
+age must be at least 18
+tags must have at most 1 item
+tags[0] must be at most 2 characters
+tags[1] must be at most 2 characters
 ```
 
 For structs:
@@ -78,7 +78,7 @@ pub fn main() !void {
         std.debug.print("Username: {s}\n", .{user.username});
         std.debug.print("Age: {s}\n", .{user.age});
     } else for (result.issues()) |issue| {
-        std.debug.print("{s}: {f}\n", .{ issue.path, issue.code });
+        std.debug.print("{f}\n", .{issue});
     }
 }
 
@@ -212,6 +212,47 @@ const Category = Schema(.{
 
 A `Ref` field holds a pointer, so you read it as `child.value.*`.
 
+## Localization
+
+Issues carry a `Code` instead of a message, so you can write messages in any language by switching
+on it. The payload holds the limit that failed, such as the `3` in `.{ .min_length = 3 }`.
+
+```zig
+fn writePortuguese(issue: sv.Issue, w: *std.Io.Writer) !void {
+    const field = if (issue.path.len == 0) "o valor" else issue.path;
+    switch (issue.code) {
+        .required => try w.print("{s} é obrigatório", .{field}),
+        .null_value => try w.print("{s} não pode ser nulo", .{field}),
+        .min_length => |n| try w.print("{s} deve ter pelo menos {d} caractere(s)", .{ field, n }),
+        .max_length => |n| try w.print("{s} deve ter no máximo {d} caractere(s)", .{ field, n }),
+        .min => |b| try w.print("{s} deve ser no mínimo {f}", .{ field, b }),
+        .max => |b| try w.print("{s} deve ser no máximo {f}", .{ field, b }),
+        .custom => |message| try w.print("{s}: {s}", .{ field, message }),
+        else => try w.print("{f}", .{issue}),
+    }
+}
+```
+
+The `else` branch falls back to the English message for codes you have not translated.
+
+Each validator reports these codes:
+
+| Validator | Codes |
+| --- | --- |
+| Any | `required`, `null_value`, `custom` |
+| Parsing | `invalid_json`, `duplicate_key`, `repeated` (a query parameter given twice) |
+| `Schema` | `not_object` |
+| `String` | `not_string`, `min_length`, `max_length`, `invalid_utf8`, `pattern` |
+| `Number` | `not_number`, `not_integer`, `out_of_range`, `min`, `max` |
+| `Boolean` | `not_boolean`, `equals` |
+| `Array` | `not_array`, `min_items`, `max_items` |
+| `Ref` | `too_deep` |
+
+`custom` holds the message returned by a `test` function, and `pattern.message` holds the regex
+config's `message`. Both are written by you, so translate them where you write them.
+`out_of_range` means the value does not fit in the number type; its payload has the type's `min`
+and `max`. `Bound` is `.{ .int = ... }` or `.{ .float = ... }` and formats with `{f}`.
+
 ## API
 
 - `Schema.parseJson(allocator, json)` parses and validates a JSON string.
@@ -226,8 +267,8 @@ Both functions return `Result(S.Type)`:
 - `value: ?S.Type` is set only when validation succeeds
 - `isValid()`
 - `issues()` returns a `[]const Issue`, where each issue has a `path` and a `code`. `code` is a
-  `Code` union, such as `.required` or `.{ .min_length = 3 }`; format it with `{f}` for the
-  default English message
+  `Code` union, such as `.required` or `.{ .min_length = 3 }`. Format an issue with `{f}` for the
+  default English message, such as `age must be at least 18`
 - `deinit()` frees everything, including `value`
 
 Malformed JSON is reported as an issue and does not return an error. The only error is `error.OutOfMemory`.

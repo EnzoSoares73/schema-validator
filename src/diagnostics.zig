@@ -136,6 +136,10 @@ pub const Code = union(enum) {
 pub const Issue = struct {
     path: []const u8,
     code: Code,
+
+    pub fn format(self: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s} {f}", .{ if (self.path.len == 0) "value" else self.path, self.code });
+    }
 };
 
 pub const Diagnostics = struct {
@@ -307,4 +311,21 @@ test "float bounds print with the shortest digits" {
     try expectMessage("must be at least 1e-5", .{ .min = .{ .float = 1e-5 } });
     try expectMessage("must be at least 3.4028235e38", .{ .min = .{ .float = std.math.floatMax(f32) } });
     try expectMessage("must be at least -1.7976931348623157e308", .{ .min = .{ .float = -std.math.floatMax(f64) } });
+}
+
+fn expectIssue(expected: []const u8, issue: Issue) !void {
+    const actual = try std.fmt.allocPrint(testing.allocator, "{f}", .{issue});
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "issue format puts the path before the message" {
+    try expectIssue("name is required", .{ .path = "name", .code = .required });
+    try expectIssue("addresses[1].street must be at least 1 character", .{ .path = "addresses[1].street", .code = .{ .min_length = 1 } });
+    try expectIssue("[0] must be a number", .{ .path = "[0]", .code = .not_number });
+    try expectIssue("tags must not contain spaces", .{ .path = "tags", .code = .{ .custom = "must not contain spaces" } });
+}
+
+test "issue format calls the root value" {
+    try expectIssue("value must be valid JSON", .{ .path = "", .code = .invalid_json });
 }

@@ -795,7 +795,7 @@ test "Leaky variants allocate in the caller's arena" {
     try testing.expect(from_value.value == null);
     try expectIssues(&from_value, &.{.{ .path = "name", .code = .{ .min_length = 2 } }});
 
-    const from_fields = try Query.parseFieldsLeaky(a, &[_]Field{.{ .name = "q", .value = "zig" }, .{ .name = "ids", .value = "7" }});
+    const from_fields = try Query.parseFieldsLeaky(a, &[_]Field{ .{ .name = "q", .value = "zig" }, .{ .name = "ids", .value = "7" } });
     try testing.expectEqual(@as(u8, 7), from_fields.value.?.ids.?[0]);
 
     const invalid = try User.parseJsonLeaky(a, "{");

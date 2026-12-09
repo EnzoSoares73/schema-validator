@@ -1,6 +1,6 @@
 .{
     .name = .schema_validator,
-    .version = "0.0.3",
+    .version = "0.1.0",
     .fingerprint = 0x961de6cb2a770967,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
@@ -9,11 +9,5 @@
             .hash = "mvzr-0.3.13-ZSOky_N2AQB5r46kRiE1qakDy1N2u8PfnIR1ht2OkPsw",
         },
     },
-    .paths = .{
-        "build.zig",
-        "build.zig.zon",
-        "src",
-        "LICENSE",
-        "README.md"
-    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "README.md" },
 }
