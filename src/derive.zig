@@ -15,6 +15,7 @@ const Array = @import("validators/array.zig").Array;
 /// A missing field gets its default value. Without one it is an issue, except for optional
 /// fields, which become null.
 pub fn Derive(comptime T: type, comptime config: SchemaConfig) type {
+    @setEvalBranchQuota(100_000);
     const info = switch (@typeInfo(T)) {
         .@"struct" => |info| info,
         else => @compileError("Derive expects a struct type, got " ++ @typeName(T)),
@@ -209,4 +210,36 @@ test "slices of optionals take null items" {
     const owned = try Derive(struct { xs: []const ?u8 }, .{}).parseJson(testing.allocator, "{\"xs\": [1, null]}");
     defer owned.deinit();
     try testing.expectEqualSlices(?u8, &.{ 1, null }, owned.result.ok.xs);
+}
+
+fn WideStruct(comptime field_count: usize) type {
+    @setEvalBranchQuota(100_000);
+    var names: [field_count][:0]const u8 = undefined;
+    for (&names, 0..) |*name, i| name.* = std.fmt.comptimePrint("a_field_{d}", .{i});
+    const attrs: std.builtin.Type.Struct.FieldAttributes = .{ .default_value_ptr = &@as(u32, 5) };
+    return @Struct(.auto, null, &names, &@splat(u32), &@splat(attrs));
+}
+
+test "structs with many fields can be derived" {
+    const Wide = Derive(WideStruct(200), .{});
+    const owned = try Wide.parseJson(testing.allocator, "{\"a_field_199\": 7}");
+    defer owned.deinit();
+    try testing.expectEqual(@as(u32, 5), owned.result.ok.a_field_0);
+    try testing.expectEqual(@as(u32, 7), owned.result.ok.a_field_199);
+
+    const fields = try Wide.parseFields(testing.allocator, &[_]struct { name: []const u8, value: []const u8 }{.{ .name = "a_field_1", .value = "8" }});
+    defer fields.deinit();
+    try testing.expectEqual(@as(u32, 8), fields.result.ok.a_field_1);
+
+    const validated = try Wide.validate(testing.allocator, owned.result.ok);
+    defer validated.deinit();
+    const json = try Wide.stringifyAlloc(testing.allocator, validated.result.ok, .{});
+    defer testing.allocator.free(json);
+    try testing.expect(std.mem.endsWith(u8, json, "\"a_field_199\":7}"));
+
+    // A schema written out, whose `Type` is generated.
+    const Written = Schema(Wide.schema_fields, .{});
+    const written = try Written.parseJson(testing.allocator, json);
+    defer written.deinit();
+    try testing.expectEqual(@as(u32, 7), written.result.ok.a_field_199);
 }

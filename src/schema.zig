@@ -32,6 +32,7 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
 /// The schema behind `Schema` and `Derive`. `Source` is the struct it was derived from, which it
 /// parses into and takes default values from; null generates one from `fields`.
 pub fn Object(comptime fields: anytype, comptime config: SchemaConfig, comptime Source: ?type) type {
+    @setEvalBranchQuota(100_000);
     const Shape = @TypeOf(fields);
     if (@typeInfo(Shape) != .@"struct")
         @compileError("Schema expects a struct literal or another Schema, got " ++ @typeName(Shape));
@@ -51,6 +52,7 @@ pub fn Object(comptime fields: anytype, comptime config: SchemaConfig, comptime 
         pub const nullable = config.nullable;
 
         pub const Type = Source orelse blk: {
+            @setEvalBranchQuota(100_000);
             var types: [names.len]type = undefined;
             var attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
             for (names, &types, &attrs) |name, *T, *attr| {
@@ -97,6 +99,7 @@ pub fn Object(comptime fields: anytype, comptime config: SchemaConfig, comptime 
         }
 
         pub fn writeJson(value: Type, jw: *Stringify) Stringify.Error!void {
+            @setEvalBranchQuota(100_000);
             try jw.beginObject();
             inline for (names) |name| {
                 const field_value = @field(value, name);
@@ -156,22 +159,19 @@ pub fn Object(comptime fields: anytype, comptime config: SchemaConfig, comptime 
             return false;
         }
 
-        /// The default value `Source` gives a field.
-        fn defaultOf(comptime name: []const u8) ?@FieldType(Type, name) {
+        /// The default value `Source`, whose fields are in the order of `names`, gives a field.
+        fn defaultOf(comptime i: usize) ?@FieldType(Type, names[i]) {
             const info = @typeInfo(Source orelse return null).@"struct";
-            const i = for (info.field_names, 0..) |n, i| {
-                if (std.mem.eql(u8, n, name)) break i;
-            } else unreachable;
-            const ptr = info.field_attrs[i].default_value_ptr orelse return null;
-            return @as(*const @FieldType(Type, name), @ptrCast(@alignCast(ptr))).*;
+            return info.field_attrs[i].defaultValue(info.field_types[i]);
         }
 
         fn collect(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics, comptime slot: anytype, comptime has: anytype) Error!?Type {
+            @setEvalBranchQuota(100_000);
             var out: Type = undefined;
             var complete = true;
-            inline for (names) |name| {
+            inline for (names, 0..) |name, i| {
                 const field_path = path.field(name);
-                const default = comptime defaultOf(name);
+                const default = comptime defaultOf(i);
                 if (default != null and !has(input, name)) {
                     @field(out, name) = default.?;
                 } else if (try slot(@field(fields, name), arena, input, name, &field_path, diag)) |v| {
