@@ -86,6 +86,23 @@ pub fn main() !void {
 
 ```
 
+## Plain structs
+
+`Derive` builds a schema from a struct you already have. Its `Type` is that struct:
+
+```zig
+const User = struct {
+    name: []const u8,
+    role: enum { admin, member } = .member,
+    nickname: ?[]const u8,
+    tags: []const []const u8 = &.{},
+};
+
+const parsed = try sv.Derive(User, .{}).parseJson(allocator, "{\"name\": \"Ana\"}");
+defer parsed.deinit();
+// parsed.result.ok is a User: role is .member, nickname is null and tags is empty
+```
+
 ## Strings: query and path parameters
 
 `parseFields` validates name/value string pairs, such as query or path parameters. It takes a
@@ -104,7 +121,7 @@ const parsed = try Search.parseFields(allocator, fields);
 defer parsed.deinit();
 ```
 
-Fields can only be `String`, `Number`, `Boolean`, an `Array` of those, or a custom validator
+Fields can only be `String`, `Number`, `Boolean`, `Enum`, an `Array` of those, or a custom validator
   with `fromText`. A nested `Schema` or `Ref` field does not compile.
 
 ## Validating other values
@@ -184,8 +201,10 @@ Every validator accepts `required` (default `true`) and `nullable` (default `fal
 | `String(config)` | `min`, `max` (length), `one_of`, `not_one_of`, `regex`, `test` |
 | `Number(T, config)` | `min`, `max`, `test`. `T` is any integer or float type, and values must fit in it |
 | `Boolean(config)` | `equals`, `test` |
+| `Enum(E, config)` | `test`. A string naming one of the tags of `E`, which is the output type |
 | `Array(Item, config)` | `min`, `max` (length), `test` (on the whole slice) |
 | `Schema(fields, config)` | nested object. `fields` can be a struct literal or another schema |
+| `Derive(T, config)` | nested object with the fields of the struct `T`. See [Plain structs](#plain-structs) |
 | `Ref(func, config)` | lazy reference for recursive schemas, `max_depth` (default 16) |
 
 Fields that are not `required` become optionals in the output type. Unknown JSON keys are ignored.
@@ -300,6 +319,7 @@ Each validator reports these codes:
 | `String` | `not_string`, `min_length`, `max_length`, `invalid_utf8`, `one_of`, `not_one_of`, `pattern` |
 | `Number` | `not_number`, `not_integer`, `out_of_range`, `min`, `max` |
 | `Boolean` | `not_boolean`, `equals` |
+| `Enum` | `not_string`, `one_of` |
 | `Array` | `not_array`, `min_items`, `max_items` |
 | `Ref` | `too_deep` |
 

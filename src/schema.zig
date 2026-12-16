@@ -23,12 +23,15 @@ pub const SchemaConfig = struct {
 };
 
 pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type {
-    const fields = if (@TypeOf(definition) == type) blk: {
-        if (!@hasDecl(definition, "schema_fields"))
-            @compileError("Schema expects a struct literal or another Schema, got " ++ @typeName(definition));
-        break :blk definition.schema_fields;
-    } else definition;
+    if (@TypeOf(definition) != type) return Object(definition, config, null);
+    if (!@hasDecl(definition, "schema_fields"))
+        @compileError("Schema expects a struct literal or another Schema, got " ++ @typeName(definition));
+    return Object(definition.schema_fields, config, definition.derived_from);
+}
 
+/// The schema behind `Schema` and `Derive`. `Source` is the struct it was derived from, which it
+/// parses into and takes default values from; null generates one from `fields`.
+pub fn Object(comptime fields: anytype, comptime config: SchemaConfig, comptime Source: ?type) type {
     const Shape = @TypeOf(fields);
     if (@typeInfo(Shape) != .@"struct")
         @compileError("Schema expects a struct literal or another Schema, got " ++ @typeName(Shape));
@@ -43,10 +46,11 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
     return struct {
         const Self = @This();
         pub const schema_fields = fields;
+        pub const derived_from = Source;
         pub const required = config.required;
         pub const nullable = config.nullable;
 
-        pub const Type = blk: {
+        pub const Type = Source orelse blk: {
             var types: [names.len]type = undefined;
             var attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
             for (names, &types, &attrs) |name, *T, *attr| {
@@ -112,7 +116,7 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             const Input = @TypeOf(input);
             if (@typeInfo(Input) == .pointer and @typeInfo(Input).pointer.size == .one)
                 return fromValue(arena, input.*, path, diag);
-            return collect(arena, input, path, diag, valueField);
+            return collect(arena, input, path, diag, valueField, hasValue);
         }
 
         pub fn fromJson(arena: std.mem.Allocator, node: std.json.Value, path: *const Path, diag: *Diagnostics) Error!?Type {
@@ -123,11 +127,11 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
                     return null;
                 },
             };
-            return collect(arena, object, path, diag, jsonField);
+            return collect(arena, object, path, diag, jsonField, hasKey);
         }
 
         pub fn fromFields(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
-            return collect(arena, input, path, diag, validator.fromFieldsSlot);
+            return collect(arena, input, path, diag, validator.fromFieldsSlot, hasNamed);
         }
 
         fn valueField(comptime V: type, arena: std.mem.Allocator, input: anytype, comptime name: []const u8, path: *const Path, diag: *Diagnostics) Error!?SlotType(V) {
@@ -139,12 +143,40 @@ pub fn Schema(comptime definition: anytype, comptime config: SchemaConfig) type 
             return validator.fromJsonSlot(V, arena, object.get(name), path, diag);
         }
 
-        fn collect(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics, comptime slot: anytype) Error!?Type {
+        fn hasValue(input: anytype, comptime name: []const u8) bool {
+            return @hasField(@TypeOf(input), name);
+        }
+
+        fn hasKey(object: std.json.ObjectMap, name: []const u8) bool {
+            return object.contains(name);
+        }
+
+        fn hasNamed(input: anytype, name: []const u8) bool {
+            for (input) |f| if (std.mem.eql(u8, f.name, name)) return true;
+            return false;
+        }
+
+        /// The default value `Source` gives a field.
+        fn defaultOf(comptime name: []const u8) ?@FieldType(Type, name) {
+            const info = @typeInfo(Source orelse return null).@"struct";
+            const i = for (info.field_names, 0..) |n, i| {
+                if (std.mem.eql(u8, n, name)) break i;
+            } else unreachable;
+            const ptr = info.field_attrs[i].default_value_ptr orelse return null;
+            return @as(*const @FieldType(Type, name), @ptrCast(@alignCast(ptr))).*;
+        }
+
+        fn collect(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics, comptime slot: anytype, comptime has: anytype) Error!?Type {
             var out: Type = undefined;
             var complete = true;
             inline for (names) |name| {
                 const field_path = path.field(name);
-                if (try slot(@field(fields, name), arena, input, name, &field_path, diag)) |v| @field(out, name) = v else complete = false;
+                const default = comptime defaultOf(name);
+                if (default != null and !has(input, name)) {
+                    @field(out, name) = default.?;
+                } else if (try slot(@field(fields, name), arena, input, name, &field_path, diag)) |v| {
+                    @field(out, name) = v;
+                } else complete = false;
             }
             return if (complete) out else null;
         }
