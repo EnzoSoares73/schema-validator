@@ -13,6 +13,11 @@ pub const UnionConfig = struct {
 };
 
 pub fn Union(comptime variants: anytype, comptime config: UnionConfig) type {
+    return Variants(variants, config, null);
+}
+
+// `Source` is the union it was derived from, which it parses into; null generates one from `variants`.
+pub fn Variants(comptime variants: anytype, comptime config: UnionConfig, comptime Source: ?type) type {
     @setEvalBranchQuota(100_000);
     const Shape = @TypeOf(variants);
     if (@typeInfo(Shape) != .@"struct" or @typeInfo(Shape).@"struct".is_tuple)
@@ -29,7 +34,7 @@ pub fn Union(comptime variants: anytype, comptime config: UnionConfig) type {
             @compileError(where ++ " must be required and not nullable; set `required` and `nullable` on the Union");
         if (config.tag) |tag_key| {
             if (!@hasDecl(V, "schema_fields"))
-                @compileError(where ++ " must be a Schema or Derive, as the tag is one of the object's keys");
+                @compileError(where ++ " must be a Schema or a Derive of a struct, as the tag is one of the object's keys");
             if (@hasField(@TypeOf(V.schema_fields), tag_key))
                 @compileError(where ++ " has a field named '" ++ tag_key ++ "', which is the Union's tag");
         }
@@ -39,16 +44,16 @@ pub fn Union(comptime variants: anytype, comptime config: UnionConfig) type {
         pub const required = config.required;
         pub const nullable = config.nullable;
 
-        pub const Tag = std.meta.FieldEnum(Shape);
+        pub const Tag = std.meta.Tag(Type);
 
-        pub const Type = blk: {
+        pub const Type = Source orelse blk: {
             @setEvalBranchQuota(100_000);
             var types: [names.len]type = undefined;
             for (names, &types) |name, *T| T.* = @field(variants, name).Type;
-            break :blk @Union(.auto, Tag, names, &types, &@splat(.{}));
+            break :blk @Union(.auto, std.meta.FieldEnum(Shape), names, &types, &@splat(.{}));
         };
 
-        const TagValidator = Enum(Tag, .{});
+        const TagValidator = Enum(std.meta.FieldEnum(Shape), .{});
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {
             const Input = @TypeOf(input);
@@ -58,6 +63,7 @@ pub fn Union(comptime variants: anytype, comptime config: UnionConfig) type {
                 }
             }
             switch (@typeInfo(Input)) {
+                .enum_literal => return fromValue(arena, @as(Type, input), path, diag),
                 .pointer => |p| if (p.size == .one) return fromValue(arena, input.*, path, diag),
                 .@"struct" => |s| if (s.field_names.len == 1 and @hasField(Type, s.field_names[0])) {
                     const name = s.field_names[0];

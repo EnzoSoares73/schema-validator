@@ -103,6 +103,34 @@ defer parsed.deinit();
 // parsed.result.ok is a User: role is .member, nickname is null and tags is empty
 ```
 
+Given a `union(enum)`, `Derive` builds a [`Union`](#unions), and takes its `tag`:
+
+```zig
+const Payment = union(enum) {
+    cash,
+    card: struct { number: []const u8 },
+};
+
+const parsed = try sv.parseJson(sv.Derive(Payment, .{ .tag = "type" }), allocator, "{\"type\": \"cash\"}");
+defer parsed.deinit();
+// parsed.result.ok is Payment.cash
+```
+
+Variants without a payload need a `tag`. To tag a union inside a derived struct, declare
+`schema_tag` in it. An explicit `tag` wins over it, and without either the union is untagged:
+
+```zig
+const Payment = union(enum) {
+    cash,
+    card: struct { number: []const u8 },
+
+    pub const schema_tag = "type";
+};
+
+const Order = sv.Derive(struct { id: u32, payment: Payment }, .{});
+// {"id": 1, "payment": {"type": "cash"}}
+```
+
 ## Strings: query and path parameters
 
 `parseFields` validates name/value string pairs, such as query or path parameters. It takes a
@@ -205,7 +233,7 @@ Every validator accepts `required` (default `true`) and `nullable` (default `fal
 | `Array(Item, config)` | `min`, `max` (length), `test` (on the whole slice) |
 | `Schema(fields, config)` | nested object. `fields` can be a struct literal or another schema |
 | `Union(variants, config)` | `tag`. One of several variants, chosen by the key named in `tag`, or else the first that is valid. See [Unions](#unions) |
-| `Derive(T, config)` | nested object with the fields of the struct `T`. See [Plain structs](#plain-structs) |
+| `Derive(T, config)` | nested object with the fields of the struct `T`, or a `Union` if `T` is a `union(enum)`. See [Plain structs](#plain-structs) |
 | `Ref(func, config)` | lazy reference for recursive schemas, `max_depth` (default 16) |
 
 Fields that are not `required` become optionals in the output type. Unknown JSON keys are ignored.

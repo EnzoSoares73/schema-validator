@@ -13,6 +13,7 @@ const unions = @import("validators/union.zig");
 pub const Schema = schema.Schema;
 pub const SchemaConfig = schema.SchemaConfig;
 pub const Derive = @import("derive.zig").Derive;
+pub const DeriveConfig = @import("derive.zig").DeriveConfig;
 pub const Number = number.Number;
 pub const NumberConfig = number.NumberConfig;
 pub const String = string.String;
