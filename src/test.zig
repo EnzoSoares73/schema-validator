@@ -11,6 +11,7 @@ test {
     _ = @import("validators/boolean.zig");
     _ = @import("validators/enum.zig");
     _ = @import("validators/ref.zig");
+    _ = @import("validators/union.zig");
     _ = @import("derive.zig");
     _ = @import("validator.zig");
     _ = @import("testing.zig");

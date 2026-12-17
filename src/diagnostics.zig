@@ -91,6 +91,7 @@ pub const Code = union(enum) {
     invalid_utf8,
     too_deep,
     repeated,
+    no_match,
     out_of_range: Range,
     min: Bound,
     max: Bound,
@@ -143,6 +144,7 @@ pub const English = struct {
             .invalid_utf8 => try w.writeAll("must be valid UTF-8"),
             .too_deep => try w.writeAll("is nested too deeply"),
             .repeated => try w.writeAll("must not be repeated"),
+            .no_match => try w.writeAll("must match one of the accepted forms"),
             .out_of_range => |r| try w.print("must be between {f} and {f}", .{ r.min, r.max }),
             .min => |b| try w.print("must be at least {f}", .{b}),
             .max => |b| try w.print("must be at most {f}", .{b}),
@@ -342,6 +344,7 @@ test "default messages" {
     try expectMessage("must be an array", .not_array);
     try expectMessage("must be valid UTF-8", .invalid_utf8);
     try expectMessage("is nested too deeply", .too_deep);
+    try expectMessage("must match one of the accepted forms", .no_match);
     try expectMessage("must not be repeated", .repeated);
     try expectMessage("must be between 0 and 255", .{ .out_of_range = .{ .min = .{ .int = 0 }, .max = .{ .int = 255 } } });
     try expectMessage("must be at least -10", .{ .min = .{ .int = -10 } });

@@ -8,6 +8,7 @@ const boolean = @import("validators/boolean.zig");
 const ref = @import("validators/ref.zig");
 const schema = @import("schema.zig");
 const enumeration = @import("validators/enum.zig");
+const unions = @import("validators/union.zig");
 
 pub const Schema = schema.Schema;
 pub const SchemaConfig = schema.SchemaConfig;
@@ -24,6 +25,8 @@ pub const Array = array.Array;
 pub const ArrayConfig = array.ArrayConfig;
 pub const Ref = ref.Ref;
 pub const RefConfig = ref.RefConfig;
+pub const Union = unions.Union;
+pub const UnionConfig = unions.UnionConfig;
 
 pub const validate = validator.validate;
 pub const parseJson = validator.parseJson;

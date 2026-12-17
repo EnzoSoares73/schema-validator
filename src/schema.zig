@@ -99,8 +99,13 @@ pub fn Object(comptime fields: anytype, comptime config: SchemaConfig, comptime 
         }
 
         pub fn writeJson(value: Type, jw: *Stringify) Stringify.Error!void {
-            @setEvalBranchQuota(100_000);
             try jw.beginObject();
+            try writeJsonFields(value, jw);
+            try jw.endObject();
+        }
+
+        pub fn writeJsonFields(value: Type, jw: *Stringify) Stringify.Error!void {
+            @setEvalBranchQuota(100_000);
             inline for (names) |name| {
                 const field_value = @field(value, name);
                 const skip = if (comptime @typeInfo(@TypeOf(field_value)) == .optional)
@@ -112,7 +117,6 @@ pub fn Object(comptime fields: anytype, comptime config: SchemaConfig, comptime 
                     try validator.writeJsonSlot(@field(fields, name), field_value, jw);
                 }
             }
-            try jw.endObject();
         }
 
         pub fn fromValue(arena: std.mem.Allocator, input: anytype, path: *const Path, diag: *Diagnostics) Error!?Type {

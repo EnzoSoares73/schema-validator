@@ -122,7 +122,7 @@ defer parsed.deinit();
 ```
 
 Fields can only be `String`, `Number`, `Boolean`, `Enum`, an `Array` of those, or a custom validator
-  with `fromText`. A nested `Schema` or `Ref` field does not compile.
+  with `fromText`. A nested `Schema`, `Union` or `Ref` field does not compile.
 
 ## Validating other values
 
@@ -204,6 +204,7 @@ Every validator accepts `required` (default `true`) and `nullable` (default `fal
 | `Enum(E, config)` | `test`. A string naming one of the tags of `E`, which is the output type |
 | `Array(Item, config)` | `min`, `max` (length), `test` (on the whole slice) |
 | `Schema(fields, config)` | nested object. `fields` can be a struct literal or another schema |
+| `Union(variants, config)` | `tag`. One of several variants, chosen by the key named in `tag`, or else the first that is valid. See [Unions](#unions) |
 | `Derive(T, config)` | nested object with the fields of the struct `T`. See [Plain structs](#plain-structs) |
 | `Ref(func, config)` | lazy reference for recursive schemas, `max_depth` (default 16) |
 
@@ -238,6 +239,44 @@ Patterns are compiled at comptime with [mvzr](https://github.com/mnemnion/mvzr):
 ```zig
 const zipValidator = String(.{ .pattern = .{ .regex = "^[0-9]{5}$", .message = "must be a 5-digit zip" } }),
 ```
+
+### Unions
+
+`Union` accepts one of several variants, and its output type is a `union(enum)`. With a `tag`, every
+variant is an object, and the key named in `tag` holds the name of the variant:
+
+```zig
+const Payment = Union(.{
+    .card = Schema(.{ .number = String(.{ .min = 12 }) }, .{}),
+    .pix = Schema(.{ .key = String(.{ .min = 1 }) }, .{}),
+}, .{ .tag = "type" });
+
+const parsed = try sv.parseJson(Payment, allocator,
+    \\{ "type": "pix", "key": "abc" }
+);
+defer parsed.deinit();
+
+switch (parsed.result) {
+    .ok => |payment| switch (payment) {
+        .card => |card| std.debug.print("card {s}\n", .{card.number}),
+        .pix => |pix| std.debug.print("pix {s}\n", .{pix.key}),
+    },
+    .invalid => |issues| for (issues) |issue| std.debug.print("{f}\n", .{issue}),
+}
+```
+
+Only the chosen variant is validated.
+
+Without a `tag`, the variants can be any validators. They are tried in order, and the first one that
+is valid wins:
+
+```zig
+const Id = Union(.{ .number = Number(u64, .{}), .text = String(.{}) }, .{});
+
+// 7 is .{ .number = 7 }, and "abc" is .{ .text = "abc" }
+```
+
+Put the strictest variant first.
 
 ### Recursive schemas
 
@@ -320,6 +359,8 @@ Each validator reports these codes:
 | `Number` | `not_number`, `not_integer`, `out_of_range`, `min`, `max` |
 | `Boolean` | `not_boolean`, `equals` |
 | `Enum` | `not_string`, `one_of` |
+| `Union` with a `tag` | `not_object`, and `required`, `null_value`, `not_string` or `one_of` on the tag |
+| `Union` without a `tag` | `no_match` |
 | `Array` | `not_array`, `min_items`, `max_items` |
 | `Ref` | `too_deep` |
 
